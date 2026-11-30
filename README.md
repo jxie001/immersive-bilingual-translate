@@ -3,7 +3,7 @@
 一个 Chrome 浏览器扩展：把网页按段落翻译成中文，**原文保留、译文紧随其后**，排版和图片都不动。
 免费、无广告、无登录、不收集任何数据。
 
-> 打包好的版本在 [Releases](https://github.com/jxie001/immersive-bilingual-translate/releases) 里下载：`沉浸式双语翻译-v1.2.0.zip`，解压后按下面第 1 节加载。
+> 打包好的版本在 [Releases](https://github.com/jxie001/immersive-bilingual-translate/releases) 里下载：`immersive-bilingual-translate-v1.2.0.zip`，解压后按下面第 1 节加载。
 
 ![效果示例](示例-双语对照效果.png)
 
