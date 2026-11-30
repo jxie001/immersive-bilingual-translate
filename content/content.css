@@ -1,0 +1,203 @@
+/* 沉浸式双语翻译 —— 页面内样式 */
+
+/* ---------- 译文块 ---------- */
+.itt-translation {
+  display: block !important;
+  margin: 0.3em 0 0.45em 0 !important;
+  padding: 0 0 0 9px !important;
+  border-left: 2px solid rgba(37, 99, 235, 0.42) !important;
+  color: #1f5fd0 !important;
+  background: transparent !important;
+  font-weight: normal !important;
+  font-style: normal !important;
+  text-decoration: none !important;
+  text-transform: none !important;
+  text-indent: 0 !important;
+  letter-spacing: normal !important;
+  white-space: pre-wrap !important;
+  word-break: break-word !important;
+  overflow-wrap: anywhere !important;
+  opacity: 0.96;
+}
+
+html.itt-dark-page .itt-translation {
+  color: #8ec2ff !important;
+  border-left-color: rgba(142, 194, 255, 0.45) !important;
+}
+
+/* ---------- 正在翻译的小转圈 ---------- */
+.itt-spinner {
+  display: inline-block !important;
+  width: 12px !important;
+  height: 12px !important;
+  margin: 0 0 0 0.45em !important;
+  padding: 0 !important;
+  border: 2px solid rgba(37, 99, 235, 0.2) !important;
+  border-top-color: rgba(37, 99, 235, 0.9) !important;
+  border-radius: 50% !important;
+  box-sizing: border-box !important;
+  vertical-align: -1px !important;
+  animation: itt-spin 0.75s linear infinite !important;
+  pointer-events: none !important;
+}
+
+html.itt-dark-page .itt-spinner {
+  border-color: rgba(142, 194, 255, 0.22) !important;
+  border-top-color: #8ec2ff !important;
+}
+
+@keyframes itt-spin {
+  to { transform: rotate(360deg); }
+}
+
+/* ---------- 右下角状态提示 ---------- */
+.itt-pill {
+  position: fixed !important;
+  right: 16px !important;
+  bottom: 16px !important;
+  z-index: 2147483000 !important;
+  display: flex !important;
+  align-items: center !important;
+  gap: 10px !important;
+  max-width: 360px;
+  padding: 8px 12px !important;
+  border-radius: 10px !important;
+  background: rgba(26, 30, 38, 0.94) !important;
+  color: #ffffff !important;
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-size: 13px !important;
+  line-height: 1.4 !important;
+  letter-spacing: normal !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28) !important;
+  backdrop-filter: blur(6px);
+  animation: itt-fade-in 0.18s ease;
+}
+
+.itt-pill.itt-pill-error {
+  background: rgba(150, 32, 32, 0.95) !important;
+}
+
+.itt-pill .itt-pill-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.itt-pill .itt-pill-btn {
+  flex: 0 0 auto;
+  margin: 0 !important;
+  padding: 3px 9px !important;
+  border: 1px solid rgba(255, 255, 255, 0.28) !important;
+  border-radius: 6px !important;
+  background: transparent !important;
+  color: #ffffff !important;
+  font-size: 12px !important;
+  font-family: inherit !important;
+  line-height: 1.3 !important;
+  cursor: pointer;
+}
+
+.itt-pill .itt-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.14) !important;
+}
+
+/* ---------- 划词翻译气泡 ---------- */
+.itt-bubble {
+  position: absolute !important;
+  z-index: 2147483001 !important;
+  width: 340px;
+  padding: 10px 12px 8px !important;
+  border: 1px solid rgba(0, 0, 0, 0.08) !important;
+  border-radius: 10px !important;
+  background: #ffffff !important;
+  color: #1f2430 !important;
+  font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-size: 13.5px !important;
+  line-height: 1.65 !important;
+  letter-spacing: normal !important;
+  text-align: left !important;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.16) !important;
+  animation: itt-fade-in 0.15s ease;
+}
+
+.itt-bubble-head {
+  display: flex !important;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 8px !important;
+  margin-bottom: 6px !important;
+  padding-bottom: 6px !important;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.07) !important;
+  color: #6b7280 !important;
+  font-size: 11.5px !important;
+}
+
+.itt-bubble-actions {
+  display: flex !important;
+  gap: 6px !important;
+}
+
+.itt-bubble-actions button {
+  margin: 0 !important;
+  padding: 1px 7px !important;
+  border: 1px solid rgba(0, 0, 0, 0.12) !important;
+  border-radius: 5px !important;
+  background: #f5f6f8 !important;
+  color: #374151 !important;
+  font-size: 11.5px !important;
+  font-family: inherit !important;
+  line-height: 1.6 !important;
+  cursor: pointer;
+}
+
+.itt-bubble-actions button:hover {
+  background: #e9ecf2 !important;
+}
+
+.itt-bubble-body {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.itt-bubble-body.itt-loading {
+  color: #9aa1ad !important;
+}
+
+/* ---------- 输入框翻译按钮 ---------- */
+.itt-input-btn {
+  position: fixed !important;
+  z-index: 2147483000 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  width: 24px !important;
+  height: 24px !important;
+  padding: 0 !important;
+  border: none !important;
+  border-radius: 6px !important;
+  background: rgba(37, 99, 235, 0.95) !important;
+  color: #ffffff !important;
+  font-family: "Microsoft YaHei", sans-serif !important;
+  font-size: 12.5px !important;
+  line-height: 1 !important;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2) !important;
+  opacity: 0.9;
+}
+
+.itt-input-btn:hover {
+  opacity: 1;
+}
+
+.itt-input-btn.itt-input-btn-back {
+  background: rgba(107, 114, 128, 0.95) !important;
+}
+
+@keyframes itt-fade-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
