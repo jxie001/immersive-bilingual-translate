@@ -64,6 +64,7 @@
   let lastFullScanAt = 0;
   const origStyle = new WeakMap();
   const spinnerOf = new WeakMap();   // 块 → 正在翻译的转圈元素
+  const trCache = new WeakMap();     // 块 → { h: 内容哈希, t: 译文 }，供页面重渲染抹掉译文后原地补回
 
   /* ===================== 工具函数 ===================== */
   function loadSettings() {
@@ -168,8 +169,27 @@
     return false;
   }
 
-  function isTranslatable(el, text) {
-    if (!text || text.length < 4) return false;
+  /* 页面正文里外文是否占多数（用于「UI 中文、内容外文」的站点自动开翻） */
+  function pageHasForeignContent() {
+    let cjk = 0, foreign = 0, picked = 0;
+    const nodes = document.querySelectorAll('p,li,h1,h2,h3,h4,blockquote,td,yt-formatted-string,#content-text,#description');
+    for (const el of nodes) {
+      if (picked >= 60 || cjk + foreign > 6000) break;
+      if (el.children.length > 2) continue;
+      const t = (el.innerText || '').trim();
+      if (t.length < 12) continue;
+      picked++;
+      for (const ch of t) {
+        if (/[\u4e00-\u9fff]/.test(ch)) cjk++;
+        else if (/[A-Za-z\uac00-\ud7af\u3040-\u30ff\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f]/.test(ch)) foreign++;
+      }
+    }
+    const total = cjk + foreign;
+    if (total < 100) return false;
+    return foreign / total > 0.35;
+  }
+
+  function isTranslatable(el, text) {    if (!text || text.length < 4) return false;
     if (!LETTER_RE.test(text)) return false;
     if (text.length < 40) {
       if (/^(https?:\/\/|www\.)[^\s]+$/i.test(text)) return false;
@@ -190,6 +210,7 @@
     if (el.hasAttribute(UI_MARK)) return true;
     if (el.isContentEditable) return true;
     if (el.getAttribute('translate') === 'no') return true;
+    if (el.id === 'movie_player') return true; // YouTube 播放器控件不翻
     return false;
   }
 
@@ -219,24 +240,53 @@
     // 若把它当成一个块来翻，整篇答案会被合成一大段、段落结构全丢。
     // 规则：自己没有直接文本、但后代还有块级文本容器 → 下沉到真正的段落。
     if (directTextLen(el) < 12) {
-      let inner = null;
-      try { inner = el.querySelector(BLOCK_SEL); } catch (e) {}
-      if (inner) {
-        let pos = '';
-        try { pos = getComputedStyle(inner).position; } catch (e) {}
-        if (pos !== 'absolute' && pos !== 'fixed') return false;
-      }
+      // 注意：不能只看 querySelector 的“第一个”块级后代。YouTube 的 ytd-app 里第一个
+      // 块级后代是个 position:fixed 的空 div（弹层根），只看它就会把整页当成一个块，
+      // 结果整站只翻出一大坨、标题/评论全都漏掉。这里要扫到第一个「有文字、且是常规流」
+      // 的块级后代才算「外层还有真正的段落」。
+      let hasStaticBlock = false;
+      try {
+        for (const inner of el.querySelectorAll(BLOCK_SEL)) {
+          if (!inner.textContent || !inner.textContent.trim()) continue;
+          let pos = '';
+          try { pos = getComputedStyle(inner).position; } catch (e) {}
+          if (pos !== 'absolute' && pos !== 'fixed') { hasStaticBlock = true; break; }
+        }
+      } catch (e) {}
+      if (hasStaticBlock) return false;
     }
     return true;
+  }
+
+  /* 文字挂在内联/自定义元素里（YouTube 的 yt-formatted-string、评论 #content-text、
+     新版相关视频的标题等）时，按普通块级规则永远扫不到：一直往下递归也没有块级标签。
+     这类“整段文字都在一个没有块级后代的小容器里”的节点，直接当成一个文本块处理。 */
+  function isInlineLeaf(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (shouldSkipElement(el)) return false;
+    let hasBlock = false;
+    try { hasBlock = !!el.querySelector(BLOCK_SEL); } catch (e) { return false; }
+    if (hasBlock) return false;
+    const t = getText(el);
+    if (t.length < 8 || t.length > 1500) return false;
+    if ((t.match(/\n/g) || []).length > 3) return false;
+    return isTranslatable(el, t);
   }
 
 
   /* 取某个块对应的译文 span：可能在块内，也可能是紧随其后的兄弟节点（截断卡片用） */
   function trOf(el) {
     if (!el) return null;
-    const inside = el.querySelector('.' + TR_CLASS);
-    if (inside) return inside;
     const tok = el.getAttribute('data-itt-tok');
+    if (tok) {
+      // 只认「属于这一块」的译文，避免容器把子块的译文当成自己的
+      for (const sp of el.querySelectorAll('.' + TR_CLASS)) {
+        if (sp.getAttribute('data-itt-tok') === tok) return sp;
+      }
+    } else {
+      const inside = el.querySelector('.' + TR_CLASS);
+      if (inside) return inside;
+    }
     if (!tok) return null;
     // 译文可能被放到某个被裁祖先的后面，所以沿祖先链找带同一标记的兄弟 span
     let cur = el;
@@ -301,13 +351,34 @@
     }
   }
 
+  /* 容器里已经嵌了「别的块」的译文（自己没翻过）：整块再翻一遍会把那段文字译两遍。
+     这种情况不再把容器当块，而是继续往下扫，只补还没译文的部分。 */
+  function hasForeignTr(el) {
+    // 子块已经有译文（甚至只是已排队）时，容器不能再整块翻一遍
+    if (el.querySelector('[data-itt-done]')) return true;
+    const tok = el.getAttribute('data-itt-tok');
+    for (const sp of el.querySelectorAll('.' + TR_CLASS)) {
+      if (!tok || sp.getAttribute('data-itt-tok') !== tok) return true;
+    }
+    return false;
+  }
+
   function collectCandidates(root, out) {
     if (!root || !root.children) return out;
     for (const el of Array.from(root.children)) {
       if (shouldSkipElement(el)) continue;
-      if (isCandidate(el)) {
+      if (BLOCK_TAGS.has(el.tagName)) {
+        if (isCandidate(el)) {
+          if (!hasForeignTr(el)) {
+            out.push(el);
+            continue; // 不再深入，避免重复
+          }
+          // 内部已有译文：继续下沉，补还没翻的子块
+        }
+      } else if (isInlineLeaf(el)) {
+        // 文字全在内联/自定义元素里（yt-formatted-string 等）：整体当一个块
         out.push(el);
-        continue; // 不再深入，避免重复
+        continue;
       }
       collectCandidates(el, out);
     }
@@ -367,6 +438,8 @@
   function processCandidate(el) {
     if (!el || !el.isConnected) return false;
     if (!isVisible(el)) return false;
+    // 新块里已经嵌着别的块的译文：不要再整块译一遍（否则同一段出两遍中文）
+    if (!el.hasAttribute('data-itt-done') && hasForeignTr(el)) return false;
 
     const text = getText(el);
     if (!isTranslatable(el, text)) return false;
@@ -382,6 +455,15 @@
 
     if (el.hasAttribute('data-itt-done')) {
       if (span && el.getAttribute('data-itt-h') === hash) return false; // 已完成且内容没变
+      // 页面框架重渲染把译文 span 删掉、但文字没变：直接用上次译文补回，不再发请求。
+      // （YouTube 这类站点会不停重建 DOM，不这样做同一段会被反复送去翻译）
+      if (!span && el.getAttribute('data-itt-h') === hash) {
+        const cached = trCache.get(el);
+        if (cached && cached.h === hash && cached.t) {
+          render(el, cached.t);
+          return true;
+        }
+      }
       const tries = (parseInt(el.getAttribute('data-itt-tries') || '0', 10) || 0) + 1;
       // Quora 的 (more) 可以来回展开多次，这里放宽到 6 次；再多就认为是框架在拉锯
       if (tries > 6) return false;
@@ -418,6 +500,15 @@
 
   function scanAndQueue(root) {
     if (!root) return;
+    // 从某个块开始补扫时（SPA 局部重渲染会直接 push 这个块），先看它自己：
+    // 这块已经有译文、文字也没变，就不要再钻进去翻它的子元素，否则父块和子块
+    // 会各出一遍中文（YouTube 的播放量/日期行就是这样重复的）。
+    if (root.nodeType === 1 && root.hasAttribute && root.hasAttribute('data-itt-done')) {
+      if (trOf(root) || isCandidate(root) || isInlineLeaf(root)) {
+        processCandidate(root);
+        if (root.hasAttribute('data-itt-done')) return;
+      }
+    }
     const candidates = collectCandidates(root, []);
     for (const el of candidates) processCandidate(el);
   }
@@ -432,7 +523,7 @@
       const el = list[i];
       if (!el.isConnected) continue;
       n++;
-      if (isCandidate(el)) {
+      if (isCandidate(el) || isInlineLeaf(el)) {
         processCandidate(el);
       } else {
         el.removeAttribute('data-itt-done');
@@ -535,6 +626,10 @@
         el.removeAttribute('data-itt-pending');
         el.removeAttribute('data-itt-ts');
         hideSpinner(el); // 译完收圈
+        const sp = trOf(el);
+        if (sp && sp.textContent) {
+          trCache.set(el, { h: el.getAttribute('data-itt-h'), t: sp.textContent });
+        }
       }
     }
   }
@@ -559,6 +654,7 @@
     const span = document.createElement('span');
     span.className = TR_CLASS;
     span.textContent = text;
+    if (el.getAttribute('data-itt-tok')) span.setAttribute('data-itt-tok', el.getAttribute('data-itt-tok'));
     span.style.setProperty('display', 'block', 'important');
     span.style.setProperty('font-size', fontSize + 'px', 'important');
     span.style.setProperty('line-height', '1.65', 'important');
@@ -1300,9 +1396,19 @@
   loadSettings().then((s) => {
     settings = s;
     if (settings.autoTranslate) {
+      let tries = 0;
       const run = () => {
         const lang = (document.documentElement.lang || '').toLowerCase();
-        if (lang.indexOf((settings.targetLang || 'zh').slice(0, 2)) === 0) return;
+        const base = (settings.targetLang || 'zh').slice(0, 2);
+        // 界面语言是中文不代表内容也是中文：YouTube、X 这类站点会把 UI 本地化，
+        // 正文仍是英/韩/日文。抽样看正文，外文占比够高才跳过「页面已是目标语言」的判断。
+        if (lang.indexOf(base) === 0) {
+          if (base === 'zh' && pageHasForeignContent()) { start(); return; }
+          if (base !== 'zh') return;
+          // 正文可能还没渲染出来（YouTube 这类先出界面、后出内容），稍后再看两眼
+          if (tries++ < 3) { setTimeout(run, 900); return; }
+          return;
+        }
         start();
       };
       if (document.readyState === 'complete') setTimeout(run, 400);
