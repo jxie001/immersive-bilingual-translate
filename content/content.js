@@ -555,7 +555,15 @@
     // 新块里已经嵌着别的块的译文：不要再整块译一遍（否则同一段出两遍中文）
     if (!el.hasAttribute('data-itt-done') && hasForeignTr(el)) return false;
 
-    const text = getText(el);
+    let text = getText(el);
+    try {
+      const cs = getComputedStyle(el);
+      if (isCompactLine(el, cs)) {
+        const ct = compactText(el, text);
+        if (!ct) return false;
+        text = ct;
+      }
+    } catch (e) { /* ignore */ }
     if (!isTranslatable(el, text)) return false;
     const hash = textHash(text);
     const span = trOf(el);
@@ -753,9 +761,6 @@
   function isCompactLine(el, cs) {
     try {
       const r = el.getBoundingClientRect();
-      // 行高 32 是旧阈值，QQ 邮箱列表行实际约 48–56px；放宽到 64，
-      // 但只对「窄条特征」成立的行生效，正文段落不会命中。
-      if (r.height > 64) return false;
       let inCompactRow = false;
       let p = el.parentElement;
       for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
@@ -767,13 +772,36 @@
           inCompactRow = true; break;
         }
       }
+      // 元素本身可能被隐藏正文撑到 200+px（QQ 邮箱 .mail-text 就是），
+      // 只要它位于 28px 的列表行内，就按单行处理，不能因为自身高度大而放弃。
+      if (r.height > 64 && !inCompactRow) return false;
       const clamp = parseInt(cs.webkitLineClamp || '0', 10) || 0;
       const clipped = /hidden|clip/.test(cs.overflow) && r.height <= 64;
       if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis' ||
             clipped || clamp === 1 || inCompactRow)) return false;
       const t = getText(el);
-      return t.length <= 500;
+      if (t.length <= 500) return true;
+      // 大块里夹着隐藏正文时，只认第一行可见文字（主题行）
+      const first = firstLineText(el);
+      return first.length >= 4 && first.length <= 500;
     } catch (e) { return false; }
+  }
+
+  function firstLineText(el) {
+    try {
+      const t = (el.innerText || '').trim();
+      for (const line of t.split(/\n/)) {
+        const s = line.trim();
+        if (s.length >= 4) return s;
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  /* 列表行里只翻可见的第一行，避免把隐藏的整封正文一起翻成几百字的大块 */
+  function compactText(el, fullText) {
+    if (fullText && fullText.length <= 500) return fullText;
+    return firstLineText(el);
   }
 
   function renderSpan(el, text) {
@@ -800,7 +828,7 @@
     const compactLine = isCompactLine(el, cs);
     span.style.setProperty('display', compactLine ? 'inline' : 'block', 'important');
     span.style.setProperty('font-size', fontSize + 'px', 'important');
-    span.style.setProperty('line-height', compactLine ? 'inherit' : '1.65', 'important');
+    span.style.setProperty('line-height', compactLine ? '1.2' : '1.65', 'important');
     if (compactLine) {
       span.style.setProperty('white-space', 'nowrap', 'important');
       // 窄条单元格：把原文也锁成单行并裁剪，否则译文会被挤到第二行、盖住下一行
@@ -831,7 +859,12 @@
     } catch (e) {}
     if (cs.direction === 'rtl') span.setAttribute('dir', 'rtl');
 
-    el.appendChild(span);
+    if (compactLine) {
+      // 放在最前面，保证译文落在列表行的第一行；追加到末尾会跑到隐藏正文下面
+      try { el.insertBefore(span, el.firstChild); } catch (e) { el.appendChild(span); }
+    } else {
+      el.appendChild(span);
+    }
     applyMode(el);
 
     // 单行窄条：保持行内，不能再走「裁剪盒外移」那套，否则又变成块级叠行
