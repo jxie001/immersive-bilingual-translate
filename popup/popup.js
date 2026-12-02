@@ -26,6 +26,8 @@ const el = {
   btnRestore: $('btnRestore'),
   btnTest: $('btnTest'),
   btnClear: $('btnClear'),
+  btnDiag: $('btnDiag'),
+  diagOut: $('diagOut'),
   status: $('status')
 };
 
@@ -144,4 +146,29 @@ el.btnTest.addEventListener('click', async () => {
 el.btnClear.addEventListener('click', async () => {
   await chrome.runtime.sendMessage({ type: 'clearCache' });
   setStatus('缓存已清空', 'ok');
+});
+
+/* 复制页面结构诊断：只含标签/类名/尺寸/文本长度，不含正文 */
+el.btnDiag.addEventListener('click', async () => {
+  const res = await sendToActiveTab({ type: 'diag' });
+  if (!res || !res.ok || !res.json) {
+    setStatus('诊断失败：' + ((res && res.error) || '当前页面不支持'), 'err');
+    return;
+  }
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(res.json);
+    copied = true;
+  } catch (e) {
+    try {
+      el.diagOut.hidden = false;
+      el.diagOut.value = res.json;
+      el.diagOut.focus();
+      el.diagOut.select();
+      copied = document.execCommand('copy');
+    } catch (e2) { copied = false; }
+  }
+  setStatus(copied
+    ? '诊断信息已复制（' + res.json.length + ' 字），直接发给开发者即可'
+    : '诊断信息已生成，请在下方文本框手动复制', copied ? 'ok' : 'err');
 });

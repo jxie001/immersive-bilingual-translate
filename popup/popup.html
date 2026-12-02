@@ -85,12 +85,16 @@
   <div class="status" id="status">快捷键 Alt + A 可随时开关翻译</div>
 
   <footer class="foot">
+    <button id="btnDiag" class="link">复制页面诊断</button>
+    <span class="sep">·</span>
     <button id="btnTest" class="link">测试接口</button>
     <span class="sep">·</span>
     <button id="btnClear" class="link">清空缓存</button>
     <span class="sep">·</span>
     <span class="hint">划词即译，输入框右上角「译」按钮可改写内容</span>
   </footer>
+
+  <textarea id="diagOut" class="diag-out" readonly hidden></textarea>
 
   <script src="popup.js"></script>
 </body>
