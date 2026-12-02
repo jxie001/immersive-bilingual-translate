@@ -255,6 +255,21 @@
       } catch (e) {}
       if (hasStaticBlock) return false;
     }
+
+    // 列表行常见：display:flex/grid，一行里并排放着发件人、主题、时间。
+    // 整行拼起来翻会把三列糊成一句、还会撑破固定行高；这种行下沉到各列分别翻。
+    try {
+      const d = getComputedStyle(el).display;
+      if ((/flex/.test(d) || /grid/.test(d)) && el.children.length >= 2) {
+        let textCols = 0;
+        for (const c of el.children) {
+          if ((c.innerText || '').trim()) textCols++;
+          if (textCols >= 2) break;
+        }
+        if (textCols >= 2) return false;
+      }
+    } catch (e) {}
+
     return true;
   }
 
@@ -644,6 +659,18 @@
     }
   }
 
+  /* 邮箱/邮件列表这类单行窄条：整行 nowrap + 省略号、行高固定。
+     译文按块追加会溢出到下一行、叠成一团；改成同一行内联显示，排版不动。 */
+  function isCompactLine(el, cs) {
+    try {
+      const r = el.getBoundingClientRect();
+      if (r.height > 32) return false;
+      if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis')) return false;
+      const t = getText(el);
+      return t.length <= 500;
+    } catch (e) { return false; }
+  }
+
   function renderSpan(el, text) {
     // 长段落被 splitLong 切成多段分别请求，这里把同一块的译文合并进同一个 span，
     // 否则一段话会碎成好几行
@@ -665,9 +692,11 @@
     span.className = TR_CLASS;
     span.textContent = text;
     if (el.getAttribute('data-itt-tok')) span.setAttribute('data-itt-tok', el.getAttribute('data-itt-tok'));
-    span.style.setProperty('display', 'block', 'important');
+    const compactLine = isCompactLine(el, cs);
+    span.style.setProperty('display', compactLine ? 'inline' : 'block', 'important');
     span.style.setProperty('font-size', fontSize + 'px', 'important');
-    span.style.setProperty('line-height', '1.65', 'important');
+    span.style.setProperty('line-height', compactLine ? 'inherit' : '1.65', 'important');
+    if (compactLine) span.style.setProperty('white-space', 'nowrap', 'important');
     span.style.setProperty('text-align', cs.textAlign === 'start' ? 'inherit' : cs.textAlign, 'important');
     span.style.setProperty('font-family', cs.fontFamily, 'important');
     span.style.setProperty('font-weight', 'normal', 'important');
@@ -684,6 +713,9 @@
 
     el.appendChild(span);
     applyMode(el);
+
+    // 单行窄条：保持行内，不能再走「裁剪盒外移」那套，否则又变成块级叠行
+    if (compactLine) return;
 
     // 关键自检：容器如果是「N 行预览」这种裁剪盒（Quora 卡片常见），
     // 追加在内部会被裁掉看不见。此时把译文挪到该块后面（实测这一层不被裁）。
