@@ -13,6 +13,7 @@
 
   /* ===================== 常量 ===================== */
   const TR_CLASS = 'itt-translation';
+  const splitOriginals = new WeakMap();
   const BLOCK_TAGS = new Set([
     'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
     'TD', 'TH', 'BLOCKQUOTE', 'DD', 'DT', 'FIGCAPTION', 'CAPTION', 'SUMMARY',
@@ -828,6 +829,7 @@
       }
       flush();
       if (segs.length < 2) return false;
+      splitOriginals.set(el, Array.from(el.childNodes).map((n) => n.cloneNode(true)));
 
       const frag = document.createDocumentFragment();
       for (const seg of segs) {
@@ -1037,10 +1039,24 @@
     if (!stats.queued && !silent) showPill('没有找到需要翻译的文本（可能是页面已为中文，或内容在特殊容器中）', 2600);
   }
 
+  function restoreSplitBlocks() {
+    try {
+      queryAllDeep('[data-itt-split]').forEach((el) => {
+        const orig = splitOriginals.get(el);
+        if (!orig) return;
+        el.textContent = '';
+        for (const n of orig) el.appendChild(n.cloneNode(true));
+        el.removeAttribute('data-itt-split');
+        splitOriginals.delete(el);
+      });
+    } catch (e) { /* ignore */ }
+  }
+
   function reset(remember) {
     active = false;
     queue = [];
     stats = { queued: 0, done: 0, failed: 0 };
+    restoreSplitBlocks();
     queryAllDeep('.' + TR_CLASS).forEach((n) => n.remove());
     queryAllDeep('.itt-spinner').forEach((n) => n.remove());
     queryAllDeep('[data-itt-done]').forEach((el) => {
