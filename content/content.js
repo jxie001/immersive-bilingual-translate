@@ -66,6 +66,87 @@
   const compactOrig = new WeakMap();  // 单行窄条：原文的 white-space/overflow 原值，重置时还原
   const spinnerOf = new WeakMap();   // 块 → 正在翻译的转圈元素
   const trCache = new WeakMap();     // 块 → { h: 内容哈希, t: 译文 }，供页面重渲染抹掉译文后原地补回
+  const shadowRoots = new Set();     // 已发现的开放 shadow root（QQ 邮箱正文就在 shadow DOM 里）
+  const OBSERVE_OPTIONS = { childList: true, subtree: true, characterData: true };
+
+  /* shadow DOM 不会继承页面里的 content.css，必须单独注入一份译文样式 */
+  const SHADOW_CSS = [
+    '.itt-translation{display:block!important;margin:.3em 0 .45em 0!important;',
+    'padding:0 0 0 9px!important;border-left:2px solid rgba(37,99,235,.42)!important;',
+    'color:#1f5fd0!important;background:transparent!important;font-weight:normal!important;',
+    'font-style:normal!important;text-decoration:none!important;text-transform:none!important;',
+    'text-indent:0!important;letter-spacing:normal!important;white-space:pre-wrap!important;',
+    'word-break:break-word!important;overflow-wrap:anywhere!important;opacity:.96;}',
+    ':host-context(.itt-dark-page) .itt-translation{color:#8ec2ff!important;',
+    'border-left-color:rgba(142,194,255,.45)!important;}',
+    '.itt-spinner{display:inline-block!important;width:12px!important;height:12px!important;',
+    'margin:0 0 0 .45em!important;padding:0!important;border:2px solid rgba(37,99,235,.2)!important;',
+    'border-top-color:rgba(37,99,235,.9)!important;border-radius:50%!important;',
+    'box-sizing:border-box!important;vertical-align:-1px!important;',
+    'animation:itt-spin .75s linear infinite!important;pointer-events:none!important;}',
+    '@keyframes itt-spin{to{transform:rotate(360deg)}}'
+  ].join('');
+
+  function ensureShadowCss(root) {
+    try {
+      if (!root || root.querySelector('style[data-itt-css]')) return;
+      const style = document.createElement('style');
+      style.setAttribute('data-itt-css', '1');
+      style.textContent = SHADOW_CSS;
+      root.insertBefore(style, root.firstChild);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* 登记一个 shadow root：注入样式、纳入 MutationObserver、后续清理/统计都走它 */
+  function trackShadow(root) {
+    if (!root || !root.host || !root.host.isConnected) return;
+    ensureShadowCss(root);
+    if (shadowRoots.has(root)) return;
+    shadowRoots.add(root);
+    try {
+      if (observer) observer.observe(root, OBSERVE_OPTIONS);
+    } catch (e) { /* ignore */ }
+  }
+
+  /* 节点树里新冒出来的 shadow host（不深挖正文，只登记 root） */
+  function discoverShadows(node) {
+    if (!node || node.nodeType !== 1) return;
+    try {
+      if (node.shadowRoot) trackShadow(node.shadowRoot);
+      for (const el of node.querySelectorAll('*')) {
+        if (el.shadowRoot) trackShadow(el.shadowRoot);
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  /* 全页找一遍开放 shadow root（自动翻译判定前调用，正文在 shadow 里也能被算进外文比例） */
+  function discoverAllShadows(root) {
+    try {
+      const base = root || document;
+      for (const el of base.querySelectorAll('*')) {
+        if (!el.shadowRoot) continue;
+        trackShadow(el.shadowRoot);
+        discoverAllShadows(el.shadowRoot);
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function eachRoot() {
+    const roots = [document];
+    for (const sr of shadowRoots) {
+      try { if (sr.host && sr.host.isConnected) roots.push(sr); } catch (e) {}
+    }
+    return roots;
+  }
+
+  function queryAllDeep(selector) {
+    const out = [];
+    for (const r of eachRoot()) {
+      try { r.querySelectorAll(selector).forEach((n) => out.push(n)); } catch (e) {}
+    }
+    return out;
+  }
+
 
   /* ===================== 工具函数 ===================== */
   function loadSettings() {
@@ -173,7 +254,8 @@
   /* 页面正文里外文是否占多数（用于「UI 中文、内容外文」的站点自动开翻） */
   function pageHasForeignContent() {
     let cjk = 0, foreign = 0, picked = 0;
-    const nodes = document.querySelectorAll('p,li,h1,h2,h3,h4,blockquote,td,yt-formatted-string,#content-text,#description');
+    discoverAllShadows(document);
+    const nodes = queryAllDeep('p,li,h1,h2,h3,h4,blockquote,td,yt-formatted-string,#content-text,#description');
     for (const el of nodes) {
       if (picked >= 60 || cjk + foreign > 6000) break;
       if (el.children.length > 2) continue;
@@ -383,6 +465,12 @@
     if (!root || !root.children) return out;
     for (const el of Array.from(root.children)) {
       if (shouldSkipElement(el)) continue;
+      // 开放 shadow root（QQ 邮箱 .xmail-html-render-shadow-wrap 的正文）：
+      // document.querySelectorAll 进不去，必须显式下钻
+      if (el.shadowRoot) {
+        trackShadow(el.shadowRoot);
+        collectCandidates(el.shadowRoot, out);
+      }
       // 已经整块翻过的容器，不再往里钻：门户卡片（The Verge、BBC 等）会在翻译后
       // 把日期/评论数重新渲染成子 span，再扫就会父块、子块各出一遍中文。
       if (el.hasAttribute && el.hasAttribute('data-itt-done')) continue;
@@ -542,7 +630,7 @@
   /* 扫描「已经标记但没有译文」的块（页面重渲染后译文被清掉的典型症状） */
   function sweepStale(limit) {
     if (!active) return 0;
-    const list = Array.from(document.querySelectorAll('[data-itt-done]'))
+    const list = queryAllDeep('[data-itt-done]')
       .filter((el) => !trOf(el));
     let n = 0;
     for (let i = 0; i < list.length && n < (limit || 150); i++) {
@@ -665,15 +753,24 @@
   function isCompactLine(el, cs) {
     try {
       const r = el.getBoundingClientRect();
-      if (r.height > 32) return false;
+      // 行高 32 是旧阈值，QQ 邮箱列表行实际约 48–56px；放宽到 64，
+      // 但只对「窄条特征」成立的行生效，正文段落不会命中。
+      if (r.height > 64) return false;
       let inCompactRow = false;
       let p = el.parentElement;
-      for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+      for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
         const pr = p.getBoundingClientRect();
-        const pd = getComputedStyle(p).display;
-        if ((/flex/.test(pd) || /grid/.test(pd)) && pr.height <= 32) { inCompactRow = true; break; }
+        const pcs = getComputedStyle(p);
+        const pd = pcs.display;
+        if ((/flex/.test(pd) || /grid/.test(pd) ||
+             pcs.position === 'absolute' || pcs.position === 'fixed') && pr.height <= 64) {
+          inCompactRow = true; break;
+        }
       }
-      if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis') && !inCompactRow) return false;
+      const clamp = parseInt(cs.webkitLineClamp || '0', 10) || 0;
+      const clipped = /hidden|clip/.test(cs.overflow) && r.height <= 64;
+      if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis' ||
+            clipped || clamp === 1 || inCompactRow)) return false;
       const t = getText(el);
       return t.length <= 500;
     } catch (e) { return false; }
@@ -800,7 +897,7 @@
   }
 
   function reapplyAllModes() {
-    document.querySelectorAll('[data-itt-done]').forEach((el) => {
+    queryAllDeep('[data-itt-done]').forEach((el) => {
       if (trOf(el)) applyMode(el);
     });
   }
@@ -822,9 +919,9 @@
     active = false;
     queue = [];
     stats = { queued: 0, done: 0, failed: 0 };
-    document.querySelectorAll('.' + TR_CLASS).forEach((n) => n.remove());
-    document.querySelectorAll('.itt-spinner').forEach((n) => n.remove());
-    document.querySelectorAll('[data-itt-done]').forEach((el) => {
+    queryAllDeep('.' + TR_CLASS).forEach((n) => n.remove());
+    queryAllDeep('.itt-spinner').forEach((n) => n.remove());
+    queryAllDeep('[data-itt-done]').forEach((el) => {
       restoreStyle(el);
       restoreCompact(el);
       el.removeAttribute('data-itt-done');
@@ -905,6 +1002,7 @@
           if (n.nodeType !== 1) continue;
           if (n.classList && n.classList.contains(TR_CLASS)) continue;
           if (n.hasAttribute(UI_MARK)) continue;
+          discoverShadows(n);
           pending.push(n);
           // 新增元素只是往老段落里补内容时，父块本身也要重查
           if (n.parentElement) pushBlock(n.parentElement);
@@ -943,11 +1041,11 @@
         }
       }, 380);
     });
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      characterData: true
-    });
+    observer.observe(document.body, OBSERVE_OPTIONS);
+    // start() 里先扫描、后挂 observer，扫描时发现的 shadow root 要补挂监听
+    for (const sr of shadowRoots) {
+      try { observer.observe(sr, OBSERVE_OPTIONS); } catch (e) {}
+    }
     observedBody = document.body;
     startWatchdog();
   }
@@ -973,7 +1071,7 @@
       }
 
       // 2) 已经翻译过的标记全部消失（整页被框架重绘）→ 全页重扫（限流，避免拖垮页面）
-      const markedNow = document.querySelectorAll('[data-itt-done]').length;
+      const markedNow = queryAllDeep('[data-itt-done]').length;
       const now = Date.now();
       if (stats.done > 0 && markedNow === 0 && lastMarkedCount > 0 &&
           now - lastRescanAt > 8000) {
@@ -1426,7 +1524,7 @@
         active: active,
         stats: stats,
         provider: lastProvider || settings.provider,
-        translated: document.querySelectorAll('.' + TR_CLASS).length
+        translated: queryAllDeep('.' + TR_CLASS).length
       });
       return;
     }
@@ -1592,8 +1690,8 @@
       busy: busy,
       queue: queue.length,
       stats: Object.assign({}, stats),
-      translated: document.querySelectorAll('.' + TR_CLASS).length,
-      marked: document.querySelectorAll('[data-itt-done]').length,
+      translated: queryAllDeep('.' + TR_CLASS).length,
+      marked: queryAllDeep('[data-itt-done]').length,
       inView: queue.filter((it) => it.rank === 3).length
     });
     window.__ittDiag = collectDiag;
