@@ -294,6 +294,31 @@ button { cursor: pointer; }
   pointer-events: none;
 }
 
+.link-layer {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  pointer-events: none;
+}
+
+.link-layer a.pdf-link {
+  position: absolute;
+  display: block;
+  pointer-events: auto;
+  cursor: pointer;
+  border-radius: 2px;
+  background: transparent;
+  text-decoration: none;
+  transition: background .12s ease, outline-color .12s ease;
+}
+
+.link-layer a.pdf-link:hover,
+.link-layer a.pdf-link:focus-visible {
+  background: rgba(20, 86, 214, .13);
+  outline: 1px solid rgba(20, 86, 214, .45);
+  outline-offset: 1px;
+}
+
 .divider {
   flex: 0 0 1px;
   align-self: stretch;

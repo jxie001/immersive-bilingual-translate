@@ -65,6 +65,7 @@
       </div>
       <div class="page-stack" id="leftStack">
         <canvas id="leftCanvas" class="page-canvas"></canvas>
+        <div id="leftLinks" class="link-layer" aria-label="原文链接"></div>
       </div>
     </section>
 
@@ -87,7 +88,7 @@
   <div id="emptyState" class="empty-state">
     <div class="empty-icon">PDF</div>
     <h2>在浏览器里读原文，右边看译文</h2>
-    <p>逐页翻译，自动预取下一页；图片和图表尽量保持原貌，图内文字标签按原坐标替换为译文。</p>
+    <p>逐页翻译，自动预取下一页；原文页保留目录、图片和外部链接，图片和图表尽量保持原貌。</p>
     <div class="empty-actions">
       <label class="btn primary">
         选择本地 PDF
@@ -104,7 +105,7 @@
 
   <footer class="footbar">
     <span id="footStatus">快捷键：← / → 翻页；打开 PDF 后自动翻译第 1 页。</span>
-    <span class="foot-tip">图片/图表原样保留；能提取到文字层的图内标签会随页翻译。</span>
+    <span class="foot-tip">原文页目录/图片/URL 链接可点击；图片图表原样保留，图内文字层标签随页翻译。</span>
   </footer>
 
   <div id="toast" class="toast" hidden></div>

@@ -53,6 +53,7 @@
     transStatus: $('transStatus'),
     footStatus: $('footStatus'),
     leftCanvas: $('leftCanvas'),
+    leftLinks: $('leftLinks'),
     rightCanvas: $('rightCanvas'),
     rightOverlay: $('rightOverlay'),
     leftStack: $('leftStack'),
@@ -297,6 +298,7 @@
     state.pageData.clear();
     state.translated.clear();
     state.pageJobs.clear();
+    clearPageLinks();
     clearTimeout(state.prefetchTimer);
   }
 
@@ -744,6 +746,81 @@
     return blocks;
   }
 
+  function linkRectToPercent(rect, viewport) {
+    if (!Array.isArray(rect) || rect.length < 4) return null;
+    const p1 = viewport.convertToViewportPoint(rect[0], rect[1]);
+    const p2 = viewport.convertToViewportPoint(rect[2], rect[3]);
+    const left = Math.min(p1[0], p2[0]);
+    const right = Math.max(p1[0], p2[0]);
+    const top = Math.min(p1[1], p2[1]);
+    const bottom = Math.max(p1[1], p2[1]);
+    if (right - left < 1 || bottom - top < 1) return null;
+    return {
+      left: clamp(left / viewport.width * 100, 0, 100),
+      top: clamp(top / viewport.height * 100, 0, 100),
+      width: clamp((right - left) / viewport.width * 100, 0.2, 100),
+      height: clamp((bottom - top) / viewport.height * 100, 0.2, 100)
+    };
+  }
+
+  function safeExternalUrl(raw) {
+    const url = String(raw || '').trim();
+    if (!url) return null;
+    try {
+      const parsed = new URL(url, window.location.href);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:' || parsed.protocol === 'mailto:') {
+        return parsed.href;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  async function resolveLinkPage(dest) {
+    if (!state.pdfDoc) return null;
+    let destArray = dest;
+    if (typeof dest === 'string') {
+      destArray = await state.pdfDoc.getDestination(dest);
+    }
+    if (!Array.isArray(destArray) || !destArray.length) return null;
+    const first = destArray[0];
+    if (first && typeof first === 'object' && typeof first.num === 'number') {
+      try {
+        return (await state.pdfDoc.getPageIndex(first)) + 1;
+      } catch (e) {
+        return null;
+      }
+    }
+    if (typeof first === 'number' && first >= 0 && first < state.numPages) {
+      return first + 1;
+    }
+    return null;
+  }
+
+  async function collectPageLinks(annotations, viewport) {
+    const links = [];
+    for (const annotation of (annotations || [])) {
+      if (!annotation || annotation.subtype !== 'Link') continue;
+      const box = linkRectToPercent(annotation.rect, viewport);
+      if (!box) continue;
+
+      const url = safeExternalUrl(annotation.url || annotation.unsafeUrl);
+      let pageNo = null;
+      if (!url && annotation.dest) {
+        try {
+          pageNo = await resolveLinkPage(annotation.dest);
+        } catch (e) { /* ignore broken destination */ }
+      }
+      if (!url && !pageNo) continue;
+
+      links.push(Object.assign({
+        url,
+        pageNo,
+        title: cleanText(annotation.contents || '')
+      }, box));
+    }
+    return links;
+  }
+
   async function getPageData(pageNo) {
     if (state.pageData.has(pageNo)) return state.pageData.get(pageNo);
     if (!state.pdfDoc) throw new Error('PDF 还没有加载');
@@ -751,6 +828,8 @@
     const page = await state.pdfDoc.getPage(pageNo);
     const viewport = page.getViewport({ scale: 1 });
     const textContent = await page.getTextContent({ includeMarkedContent: false });
+    const annotations = await page.getAnnotations({ intent: 'display' }).catch(() => []);
+    const links = await collectPageLinks(annotations, viewport);
     const items = makeItems(textContent, viewport);
     const lines = groupLines(items);
     const blocks = buildBlocks(lines);
@@ -763,6 +842,7 @@
       items,
       lines,
       blocks,
+      links,
       translatedComplete: false,
       renderScale: 0
     };
@@ -799,6 +879,45 @@
     return scale;
   }
 
+  function clearPageLinks() {
+    if (el.leftLinks) el.leftLinks.replaceChildren();
+  }
+
+  function renderPageLinks(data) {
+    if (!el.leftLinks) return;
+    el.leftLinks.replaceChildren();
+    if (!data || !Array.isArray(data.links)) return;
+
+    for (const link of data.links) {
+      const a = document.createElement('a');
+      a.className = 'pdf-link';
+      a.style.left = link.left + '%';
+      a.style.top = link.top + '%';
+      a.style.width = link.width + '%';
+      a.style.height = link.height + '%';
+      a.title = link.url
+        ? (link.title ? `${link.title}\n${link.url}` : `打开链接：${link.url}`)
+        : `跳转到第 ${link.pageNo} 页`;
+
+      if (link.url) {
+        a.href = link.url;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.setAttribute('aria-label', `打开原文链接：${link.url}`);
+      } else {
+        a.href = '#';
+        a.setAttribute('aria-label', `跳转到第 ${link.pageNo} 页`);
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          if (link.pageNo && link.pageNo !== state.currentPage) {
+            goToPage(link.pageNo);
+          }
+        });
+      }
+      el.leftLinks.appendChild(a);
+    }
+  }
+
   function renderPage(data, token) {
     // PDF.js 不允许同一个 canvas 同时存在两个 render task。
     // 快速翻页时上一页可能还没画完，这里用串行队列把整次渲染（左页+右页）排队。
@@ -813,6 +932,7 @@
     const scale = await renderBase(el.leftCanvas, data.page);
     if (token !== state.pageToken) return;
     data.renderScale = scale;
+    renderPageLinks(data);
 
     // 右页不重复 render 同一个 PDFPageProxy（某些 PDF 页重复 render 会卡住），
     // 直接把左页已渲染好的位图拷贝过去，既更快也完全保持图片/线条原貌。
@@ -1061,6 +1181,7 @@
     const target = clamp(Number(pageNo) || 1, 1, state.numPages || 1);
     const token = ++state.pageToken;
     state.currentPage = target;
+    clearPageLinks();
     updateNav();
     setTransStatus('正在加载页面…', 'busy');
     setFoot(`正在渲染第 ${target} 页…`);
