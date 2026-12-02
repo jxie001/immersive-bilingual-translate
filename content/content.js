@@ -69,7 +69,7 @@
   const spinnerOf = new WeakMap();   // 块 → 正在翻译的转圈元素
   const trCache = new WeakMap();     // 块 → { h: 内容哈希, t: 译文 }，供页面重渲染抹掉译文后原地补回
   const shadowRoots = new Set();     // 已发现的开放 shadow root（QQ 邮箱正文就在 shadow DOM 里）
-  const OBSERVE_OPTIONS = { childList: true, subtree: true, characterData: true };
+  const OBSERVE_OPTIONS = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style', 'hidden'] };
 
   /* shadow DOM 不会继承页面里的 content.css，必须单独注入一份译文样式 */
   const SHADOW_CSS = [
@@ -343,6 +343,9 @@
   }
 
   function isTranslatable(el, text) {    if (!text || text.length < 4) return false;
+    // 展开/更多这类导航词不翻，避免正文下面多出一行没意义的中文
+    const low = text.trim().toLowerCase();
+    if (/^(?:\(?\s*(?:more|show more|read more|see more|load more|查看更多|展开|更多|更多的)\s*\)?)(?:\s*\(?\s*(?:more|更多的)\s*\)?)?$/.test(low)) return false;
     if (!LETTER_RE.test(text)) return false;
     if (text.length < 40) {
       if (/^(https?:\/\/|www\.)[^\s]+$/i.test(text)) return false;
@@ -545,7 +548,11 @@
       }
       // 已经整块翻过的容器，不再往里钻：门户卡片（The Verge、BBC 等）会在翻译后
       // 把日期/评论数重新渲染成子 span，再扫就会父块、子块各出一遍中文。
-      if (el.hasAttribute && el.hasAttribute('data-itt-done')) continue;
+      // 例外：折叠预览展开后，旧的“可见前缀译文”要换成逐段译文。
+      if (el.hasAttribute && el.hasAttribute('data-itt-done')) {
+        rescanExpandedContainer(el);
+        continue;
+      }
       // Quora 这类“只显示几行 + (more)”的折叠卡片：整块只翻可见部分，
       // 不再往下钻，否则会把隐藏的整篇答案翻成一大段中文。
       if (visibleOnlyBox(el)) { out.push(el); continue; }
@@ -701,9 +708,31 @@
     return true;
   }
 
+  /* 折叠预览被点开（(more)）后：旧译文只是可见前缀，必须丢掉，
+     清掉容器标记，重新按展开后的段落逐段翻。 */
+  function rescanExpandedContainer(el) {
+    if (!el || !el.hasAttribute || !el.hasAttribute('data-itt-done')) return false;
+    if (visibleOnlyBox(el)) return false;            // 仍然折叠着
+    if (isCandidate(el) || isInlineLeaf(el)) return false; // 仍是单段，processCandidate 处理
+    const oldGen = parseInt(el.getAttribute('data-itt-gen') || '0', 10) || 0;
+    removeTr(el);
+    restoreStyle(el);
+    try { restoreCompact(el); } catch (e) {}
+    for (const a of ['data-itt-done', 'data-itt-h', 'data-itt-pending', 'data-itt-new',
+      'data-itt-tok', 'data-itt-rem', 'data-itt-qh', 'data-itt-ts', 'data-itt-tries']) {
+      el.removeAttribute(a);
+    }
+    // 旧队列里的分片代际对不上，回来时会被丢弃
+    el.setAttribute('data-itt-gen', String(oldGen + 1));
+    scanAndQueue(el);
+    return true;
+  }
+
   function scanAndQueue(root) {
     if (!root) return;
     if (root.nodeType === 1 && root.tagName === 'DIV') splitBrBlock(root);
+    // 折叠容器展开后，原来的“可见前缀译文”已经不适用，先清掉再按段落重扫
+    if (root.nodeType === 1 && root.hasAttribute && rescanExpandedContainer(root)) return;
     // 从某个块开始补扫时（SPA 局部重渲染会直接 push 这个块），先看它自己：
     // 这块已经有译文、文字也没变，就不要再钻进去翻它的子元素，否则父块和子块
     // 会各出一遍中文（YouTube 的播放量/日期行就是这样重复的）。
@@ -1018,8 +1047,7 @@
     span.style.setProperty('line-height', qqMode ? '1.4' : (compactLine ? '1.2' : '1.65'), 'important');
     if (qqMode) {
       span.style.setProperty('white-space', 'normal', 'important');
-      span.style.setProperty('max-height', '32px', 'important');
-      span.style.setProperty('overflow', 'hidden', 'important');
+      // 译文不裁：原文可见部分多长，中文就完整显示在第二行，列表行继续跟着变高
     }
     if (compactLine && !qqMode) {
       span.style.setProperty('white-space', 'nowrap', 'important');
@@ -1270,13 +1298,15 @@
       if (!node) return;
       let cur = node.nodeType === 1 ? node : node.parentElement;
       for (let i = 0; i < 6 && cur; i++) {
-        if (cur.nodeType === 1 && BLOCK_TAGS.has(cur.tagName)) {
-          pending.push(cur);
-          return;
+        if (cur.nodeType === 1) {
+          if (BLOCK_TAGS.has(cur.tagName) && pending.indexOf(cur) === -1) pending.push(cur);
+          // 折叠容器本身可能带着 data-itt-done，展开时只改了内部文字，
+          // 也要把容器送进 pending，否则旧的“可见前缀译文”不会被清掉
+          if (cur.hasAttribute && cur.hasAttribute('data-itt-done') && pending.indexOf(cur) === -1) pending.push(cur);
         }
         cur = cur.parentElement;
       }
-      if (node.nodeType === 1) pending.push(node);
+      if (node.nodeType === 1 && pending.indexOf(node) === -1) pending.push(node);
     };
     observer = new MutationObserver((muts) => {
       if (!active) return;
@@ -1284,6 +1314,14 @@
         if (m.type === 'characterData') {
           // 文本内容就地更新（React 常用 / (more) 展开）：重新检查它所在的块
           if (m.target) pushBlock(m.target.parentElement);
+          continue;
+        }
+        if (m.type === 'attributes') {
+          const t = m.target;
+          if (!t || t.nodeType !== 1) continue;
+          if ((t.classList && t.classList.contains(TR_CLASS)) || t.hasAttribute(UI_MARK)) continue;
+          // 折叠→展开通常只改 class/style，不改文字；把容器本身送去重查
+          pending.push(t);
           continue;
         }
         if (!m.addedNodes) continue;
@@ -1436,8 +1474,11 @@
               // 已经翻过、但内容变长了（点了 (more) 展开）→ 重新翻这一段
               checked++;
               const t = getText(el);
-              if (t && textHash(t) !== el.getAttribute('data-itt-h') && isCandidate(el)) {
-                if (processCandidate(el)) found++;
+              if (t && textHash(t) !== el.getAttribute('data-itt-h')) {
+                if (rescanExpandedContainer(el)) found++;
+                else if (isCandidate(el)) {
+                  if (processCandidate(el)) found++;
+                }
               }
             }
           }
