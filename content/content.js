@@ -63,6 +63,7 @@
   let lastViewportAt = 0;
   let lastFullScanAt = 0;
   const origStyle = new WeakMap();
+  const compactOrig = new WeakMap();  // 单行窄条：原文的 white-space/overflow 原值，重置时还原
   const spinnerOf = new WeakMap();   // 块 → 正在翻译的转圈元素
   const trCache = new WeakMap();     // 块 → { h: 内容哈希, t: 译文 }，供页面重渲染抹掉译文后原地补回
 
@@ -665,7 +666,14 @@
     try {
       const r = el.getBoundingClientRect();
       if (r.height > 32) return false;
-      if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis')) return false;
+      let inCompactRow = false;
+      let p = el.parentElement;
+      for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+        const pr = p.getBoundingClientRect();
+        const pd = getComputedStyle(p).display;
+        if ((/flex/.test(pd) || /grid/.test(pd)) && pr.height <= 32) { inCompactRow = true; break; }
+      }
+      if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis') && !inCompactRow) return false;
       const t = getText(el);
       return t.length <= 500;
     } catch (e) { return false; }
@@ -696,7 +704,22 @@
     span.style.setProperty('display', compactLine ? 'inline' : 'block', 'important');
     span.style.setProperty('font-size', fontSize + 'px', 'important');
     span.style.setProperty('line-height', compactLine ? 'inherit' : '1.65', 'important');
-    if (compactLine) span.style.setProperty('white-space', 'nowrap', 'important');
+    if (compactLine) {
+      span.style.setProperty('white-space', 'nowrap', 'important');
+      // 窄条单元格：把原文也锁成单行并裁剪，否则译文会被挤到第二行、盖住下一行
+      try {
+        if (!compactOrig.has(el)) {
+          compactOrig.set(el, {
+            ws: el.style.getPropertyValue('white-space'), wsP: el.style.getPropertyPriority('white-space'),
+            ov: el.style.getPropertyValue('overflow'), ovP: el.style.getPropertyPriority('overflow'),
+            to: el.style.getPropertyValue('text-overflow'), toP: el.style.getPropertyPriority('text-overflow')
+          });
+        }
+        el.style.setProperty('white-space', 'nowrap', 'important');
+        el.style.setProperty('overflow', 'hidden', 'important');
+        el.style.setProperty('text-overflow', 'ellipsis', 'important');
+      } catch (e) {}
+    }
     span.style.setProperty('text-align', cs.textAlign === 'start' ? 'inherit' : cs.textAlign, 'important');
     span.style.setProperty('font-family', cs.fontFamily, 'important');
     span.style.setProperty('font-weight', 'normal', 'important');
@@ -754,6 +777,18 @@
     }
   }
 
+  function restoreCompact(el) {
+    if (!compactOrig.has(el)) return;
+    const o = compactOrig.get(el);
+    el.style.removeProperty('white-space');
+    el.style.removeProperty('overflow');
+    el.style.removeProperty('text-overflow');
+    if (o.ws) el.style.setProperty('white-space', o.ws, o.wsP || '');
+    if (o.ov) el.style.setProperty('overflow', o.ov, o.ovP || '');
+    if (o.to) el.style.setProperty('text-overflow', o.to, o.toP || '');
+    compactOrig.delete(el);
+  }
+
   function restoreStyle(el) {
     if (!origStyle.has(el)) return;
     const o = origStyle.get(el);
@@ -791,6 +826,7 @@
     document.querySelectorAll('.itt-spinner').forEach((n) => n.remove());
     document.querySelectorAll('[data-itt-done]').forEach((el) => {
       restoreStyle(el);
+      restoreCompact(el);
       el.removeAttribute('data-itt-done');
       el.removeAttribute('data-itt-h');
       el.removeAttribute('data-itt-qh');
