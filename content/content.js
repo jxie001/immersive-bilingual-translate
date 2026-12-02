@@ -1400,6 +1400,11 @@
   /* ===================== 消息与设置 ===================== */
   function onMessage(msg, sender, sendResponse) {
     if (!msg || !msg.type) return;
+    if (msg.type === 'diag') {
+      try { sendResponse({ ok: true, json: collectDiag() }); }
+      catch (e) { sendResponse({ ok: false, error: String(e) }); }
+      return;
+    }
     if (msg.type === 'toggle') {
       toggle();
       sendResponse({ ok: true, active: active });
@@ -1457,6 +1462,128 @@
     });
   } catch (e) { /* ignore */ }
 
+  /* ===================== 页面结构诊断 ===================== */
+  /* 只采集标签、类名、尺寸、布局与文本长度，不采集任何正文内容，便于排查特殊站点排版 */
+  function diagEl(el) {
+    let cls = '';
+    try { cls = Array.from(el.classList).slice(0, 2).join('.').slice(0, 32); } catch (e) {}
+    let cs = {};
+    try { cs = getComputedStyle(el); } catch (e) {}
+    let r = { width: 0, height: 0 };
+    try { r = el.getBoundingClientRect(); } catch (e) {}
+    let len = 0;
+    try { len = (el.innerText || '').trim().length; } catch (e) {}
+    return {
+      tag: el.tagName,
+      cls: cls,
+      w: Math.round(r.width), h: Math.round(r.height),
+      pos: cs.position || '', disp: cs.display || '', ov: cs.overflow || '', ws: cs.whiteSpace || '',
+      len: len,
+      tr: !!el.querySelector('.' + TR_CLASS),
+      done: el.hasAttribute && el.hasAttribute('data-itt-done')
+    };
+  }
+
+  function collectDiag() {
+    const host = location.hostname;
+    const pathKind = /\/read\//.test(location.pathname) ? 'read' : (/\/list/.test(location.pathname) ? 'list' : 'other');
+    const frames = [];
+    try {
+      for (const f of Array.from(document.querySelectorAll('iframe')).slice(0, 8)) {
+        const src = f.getAttribute('src') || '';
+        let kind = 'http';
+        if (!src) kind = 'empty';
+        else if (src.indexOf('about:blank') === 0) kind = 'about:blank';
+        else if (src.indexOf('about:srcdoc') === 0) kind = 'srcdoc';
+        else if (src.indexOf('data:') === 0) kind = 'data';
+        else if (src.indexOf('blob:') === 0) kind = 'blob';
+        let inner = { ok: false, bodyLen: 0, p: 0, tr: 0, kids: 0 };
+        try {
+          const d = f.contentDocument;
+          if (d) {
+            inner.ok = true;
+            inner.bodyLen = ((d.body && d.body.innerText) || '').trim().length;
+            inner.p = d.querySelectorAll('p').length;
+            inner.tr = d.querySelectorAll('.' + TR_CLASS).length;
+            inner.kids = d.body ? d.body.children.length : 0;
+          }
+        } catch (e) {}
+        let r = { width: 0, height: 0 };
+        try { r = f.getBoundingClientRect(); } catch (e) {}
+        frames.push(Object.assign({ kind, w: Math.round(r.width), h: Math.round(r.height) }, inner));
+      }
+    } catch (e) {}
+
+    // 开放 shadow root 的分布：邮件正文/列表有时会被 Web Component 包住
+    const shadow = [];
+    try {
+      const scan = (root, depth) => {
+        for (const el of Array.from(root.querySelectorAll('*'))) {
+          if (!el.shadowRoot || shadow.length >= 8) continue;
+          const sr = el.shadowRoot;
+          let slen = 0;
+          try { slen = (sr.textContent || '').trim().length; } catch (e) {}
+          shadow.push({
+            host: el.tagName, cls: (typeof el.className === 'string' ? el.className.trim().slice(0, 32) : ''),
+            mode: sr.mode, kids: sr.children.length, len: slen,
+            p: sr.querySelectorAll('p').length, tr: sr.querySelectorAll('.' + TR_CLASS).length
+          });
+          if (depth < 2) scan(sr, depth + 1);
+        }
+      };
+      scan(document, 0);
+    } catch (e) {}
+
+    const texts = [];
+    try {
+      for (const el of Array.from(document.querySelectorAll('div,article,section,td,p'))) {
+        let t = '';
+        try { t = (el.innerText || '').trim(); } catch (e) {}
+        if (t.length < 200 || t.length > 30000) continue;
+        if (el.getClientRects().length === 0) continue;
+        texts.push(diagEl(el));
+      }
+    } catch (e) {}
+    texts.sort((a, b) => b.len - a.len);
+
+    const lists = [];
+    try {
+      for (const p of Array.from(document.querySelectorAll('div,ul,ol,section,main'))) {
+        if (!p.children || p.children.length < 4) continue;
+        const rows = Array.from(p.children);
+        const keyOf = (c) => c.tagName + '.' + (typeof c.className === 'string' ? c.className.trim().split(/\s+/).slice(0, 2).join('.') : '');
+        const counts = {};
+        for (const c of rows) { const k = keyOf(c); counts[k] = (counts[k] || 0) + 1; }
+        let best = 0;
+        for (const k in counts) if (counts[k] > best) best = counts[k];
+        if (best < 4) continue;
+        let r = { height: 0 };
+        try { r = p.getBoundingClientRect(); } catch (e) {}
+        if (r.height < 80) continue;
+        lists.push({
+          parent: diagEl(p),
+          role: p.getAttribute('role') || '',
+          count: best,
+          rows: rows.slice(0, 6).map((row) => Object.assign(diagEl(row), {
+            cells: Array.from(row.children).slice(0, 8).map(diagEl)
+          }))
+        });
+        if (lists.length >= 3) break;
+      }
+    } catch (e) {}
+
+    return JSON.stringify({
+      host, pathKind,
+      lang: document.documentElement.lang || '',
+      settings: { displayMode: settings.displayMode, autoTranslate: settings.autoTranslate },
+      body: document.body ? diagEl(document.body) : null,
+      frames,
+      shadow,
+      texts: texts.slice(0, 12),
+      lists
+    });
+  }
+
   /* ===================== 初始化 ===================== */
   // 调试入口：可在控制台的隔离环境里查看状态（普通网页无法访问）
   try {
@@ -1469,6 +1596,7 @@
       marked: document.querySelectorAll('[data-itt-done]').length,
       inView: queue.filter((it) => it.rank === 3).length
     });
+    window.__ittDiag = collectDiag;
   } catch (e) { /* ignore */ }
 
   loadSettings().then((s) => {

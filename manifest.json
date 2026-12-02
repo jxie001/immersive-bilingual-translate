@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "沉浸式双语翻译",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "description": "免费无广告的沉浸式网页双语翻译：原文与译文对照显示，内置免费接口，也可接入自己的 AI 大模型接口。",
   "icons": {
     "16": "icons/icon16.png",
@@ -13,7 +13,7 @@
     "default_popup": "popup/popup.html",
     "default_title": "沉浸式双语翻译"
   },
-  "permissions": ["storage", "activeTab"],
+  "permissions": ["storage", "activeTab", "clipboardWrite"],
   "host_permissions": ["<all_urls>"],
   "background": {
     "service_worker": "background.js"
