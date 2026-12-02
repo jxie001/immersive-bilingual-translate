@@ -202,6 +202,70 @@ select:focus {
   background: #f2f4f7;
 }
 
+/* ---------- PDF 阅读器入口 ---------- */
+.pdf-entry {
+  margin: 8px 0 10px;
+  padding-top: 10px;
+  border-top: 1px dashed rgba(37, 99, 235, 0.16);
+}
+
+.pdf-btn {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #cfdcf4;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #f8fbff, #eff5ff);
+  color: #173a70;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color .15s ease, box-shadow .15s ease, transform .15s ease;
+}
+
+.pdf-btn:hover {
+  border-color: #9ebbea;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.12);
+}
+
+.pdf-btn:active { transform: translateY(1px); }
+
+.pdf-btn-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border: 1px solid #bcd2f3;
+  border-radius: 7px;
+  background: #fff;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: .02em;
+  box-shadow: 0 3px 8px rgba(37, 99, 235, 0.10);
+}
+
+.pdf-btn span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pdf-btn strong {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.pdf-btn small {
+  color: #6a7f9d;
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
 /* ---------- 状态与页脚 ---------- */
 .status {
   min-height: 18px;

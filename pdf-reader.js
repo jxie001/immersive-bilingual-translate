@@ -1,0 +1,1227 @@
+/* 沉浸式双语翻译 —— PDF 双语阅读器
+ *
+ * 设计目标：
+ * 1. 左页原文、右页译文；右页以 PDF 原页为底图，不重排页面；
+ * 2. 按 PDF 的文字坐标和版面关系聚合段落，不按换行符硬切句子；
+ * 3. 当前页翻译完成后，后台预取下一页；
+ * 4. 图表、图片原样保留；能提取到文字层的图内标签按原坐标覆盖为译文。
+ */
+(() => {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+
+  const DEFAULTS = {
+    provider: 'auto',
+    targetLang: 'zh-CN',
+    autoTranslate: false,
+    displayMode: 'bilingual',
+    llmBaseUrl: 'https://api.deepseek.com/v1',
+    llmModel: 'deepseek-chat',
+    llmApiKey: ''
+  };
+
+  const BATCH_SIZE = 18;
+  const PAGE_PREFETCH_DELAY = 260;
+
+  const hasChrome = typeof chrome !== 'undefined' && !!chrome.runtime && !!chrome.runtime.id;
+
+  if (typeof pdfjsLib === 'undefined') {
+    document.body.innerHTML = '<div style="padding:40px;font:16px/1.8 sans-serif">pdf.js 没有加载成功，请重新安装扩展或检查 pdfjs/pdf.min.js 是否存在。</div>';
+    return;
+  }
+
+  pdfjsLib.GlobalWorkerOptions.workerSrc = hasChrome
+    ? chrome.runtime.getURL('pdfjs/pdf.worker.min.js')
+    : 'pdfjs/pdf.worker.min.js';
+
+  /* ------------------------------------------------------------------ *
+   * DOM
+   * ------------------------------------------------------------------ */
+  const el = {
+    fileInput: $('fileInput'),
+    emptyFileInput: $('emptyFileInput'),
+    fileMeta: $('fileMeta'),
+    targetLang: $('targetLang'),
+    btnSettings: $('btnSettings'),
+    prevPage: $('prevPage'),
+    nextPage: $('nextPage'),
+    pageInput: $('pageInput'),
+    pageCount: $('pageCount'),
+    leftPageNo: $('leftPageNo'),
+    rightPageNo: $('rightPageNo'),
+    transStatus: $('transStatus'),
+    footStatus: $('footStatus'),
+    leftCanvas: $('leftCanvas'),
+    rightCanvas: $('rightCanvas'),
+    rightOverlay: $('rightOverlay'),
+    leftStack: $('leftStack'),
+    rightStack: $('rightStack'),
+    reader: $('reader'),
+    emptyState: $('emptyState'),
+    dropMask: $('dropMask'),
+    toast: $('toast')
+  };
+
+  const state = {
+    pdfDoc: null,
+    numPages: 0,
+    currentPage: 1,
+    pageToken: 0,
+    languageEpoch: 0,
+    settings: Object.assign({}, DEFAULTS),
+    pageData: new Map(),          // pageNo -> layout data
+    translated: new Map(),        // pageNo -> Map(blockId -> Chinese)
+    pageJobs: new Map(),          // pageNo -> { promise, epoch }
+    prefetchTimer: null,
+    renderChain: Promise.resolve(),
+    toastTimer: null,
+    dragDepth: 0,
+    loading: false,
+    opening: false
+  };
+
+  document.body.classList.add('no-pdf');
+
+  /* ------------------------------------------------------------------ *
+   * 基础工具
+   * ------------------------------------------------------------------ */
+  function isCjk(ch) {
+    return /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(ch);
+  }
+
+  function cleanText(s) {
+    return String(s == null ? '' : s)
+      .replace(/\u0000/g, '')
+      .replace(/\u00ad/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function clamp(n, lo, hi) {
+    return Math.max(lo, Math.min(hi, n));
+  }
+
+  function toast(message, ms) {
+    clearTimeout(state.toastTimer);
+    el.toast.textContent = message;
+    el.toast.hidden = false;
+    state.toastTimer = setTimeout(() => { el.toast.hidden = true; }, ms || 4200);
+  }
+
+  function setTransStatus(text, kind) {
+    el.transStatus.textContent = text;
+    el.transStatus.className = 'status-chip' + (kind ? ' ' + kind : '');
+  }
+
+  function setFoot(text) {
+    el.footStatus.textContent = text;
+  }
+
+  function setNavDisabled() {
+    const has = !!state.pdfDoc && !state.opening;
+    el.prevPage.disabled = !has || state.currentPage <= 1;
+    el.nextPage.disabled = !has || state.currentPage >= state.numPages;
+    el.pageInput.disabled = !has;
+  }
+
+  function updateNav() {
+    el.pageInput.value = state.currentPage || 1;
+    el.pageInput.max = state.numPages || 1;
+    el.pageCount.textContent = state.numPages || '--';
+    el.leftPageNo.textContent = state.pdfDoc ? `第 ${state.currentPage} 页` : '第 1 页';
+    el.rightPageNo.textContent = state.pdfDoc ? `第 ${state.currentPage} 页` : '第 1 页';
+    setNavDisabled();
+  }
+
+  function updateFileMeta(name) {
+    if (!state.pdfDoc) {
+      el.fileMeta.textContent = '逐页翻译 · 原文左 / 译文右 · 后台预取下一页';
+      return;
+    }
+    const n = state.numPages;
+    el.fileMeta.textContent = `${name || 'PDF 文档'} · 共 ${n} 页 · 逐页翻译`;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 设置
+   * ------------------------------------------------------------------ */
+  function loadSettings() {
+    if (!hasChrome || !chrome.storage || !chrome.storage.local) {
+      el.targetLang.value = 'zh-CN';
+      return;
+    }
+    chrome.storage.local.get(DEFAULTS, (s) => {
+      state.settings = Object.assign({}, DEFAULTS, s || {});
+      if (el.targetLang.querySelector(`option[value="${state.settings.targetLang}"]`)) {
+        el.targetLang.value = state.settings.targetLang;
+      }
+    });
+  }
+
+  function saveTargetLang() {
+    state.settings.targetLang = el.targetLang.value;
+    if (hasChrome && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ targetLang: state.settings.targetLang });
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 翻译接口：复用扩展 background 的 translate 协议
+   * ------------------------------------------------------------------ */
+
+  // 纯技术标识在短标签里很容易被机翻误译（BOR 硼酸、PUC 公用事业委员会、port 港口…）：
+  // 先把词形像寄存器/信号名的 token 换成占位符，翻完再原样还原。
+  function protectTechnicalTerms(text) {
+    const tokens = [];
+    let protectedText = String(text || '');
+    const techRe = /\b(?:[A-Z][A-Z0-9_]{1,}|[A-Za-z]+[A-Z][A-Za-z0-9_]*|[A-Z][A-Z0-9_]{1,}[a-z])\b/g;
+
+    protectedText = protectedText.replace(techRe, (m) => {
+      // 单字母 A / I 是普通英文，不保护
+      if (m.length < 2) return m;
+      const token = `ZQXK${tokens.length}ZQXK`;
+      tokens.push(m);
+      return token;
+    });
+
+    return {
+      text: protectedText,
+      restore: (tr) => {
+        let out = String(tr || '');
+        for (let i = 0; i < tokens.length; i++) {
+          out = out.split(`ZQXK${i}ZQXK`).join(tokens[i]);
+        }
+        return out;
+      }
+    };
+  }
+
+  const MANUAL_LABEL_TRANSLATIONS = {
+    'BOR shadow': 'BOR 影子',
+    'brownout circuit': '掉电电路',
+    'from port': '从端口',
+    'from port wakeup logic': '从端口唤醒逻辑',
+    'clr': '清除',
+    'PUC Logic': 'PUC 逻辑',
+    'PUCs': 'PUC',
+    'Module PUCs': '模块 PUC',
+    'Delay': '延迟',
+    'Watchdog Timer': '看门狗定时器',
+    'wakeup logic': '唤醒逻辑'
+  };
+
+  function fixTranslation(source, translation) {
+    const src = cleanText(source);
+    const tr = String(translation || '').trim();
+    if (state.settings.targetLang !== 'zh-CN') return tr;
+    if (MANUAL_LABEL_TRANSLATIONS[src]) return MANUAL_LABEL_TRANSLATIONS[src];
+
+    let out = tr;
+    // 兜底修正短标签中常见的机翻歧义
+    out = out.replace(/硼酸阴影/g, 'BOR 影子')
+      .replace(/硼酸/g, 'BOR')
+      .replace(/从港口/g, '从端口')
+      .replace(/清除率/g, '清除')
+      .replace(/公用事业委员会/g, 'PUC')
+      .replace(/^NOTE\s*[：:]\s*/i, '注意：')
+      .replace(/^Notes?\s*[：:]\s*/i, '注：');
+    // PDF 图注/表注编号后的中文句号改回英文编号习惯
+    if (/^(Figure|Table)\b/i.test(src)) {
+      out = out.replace(/^(图|表)\s*(\d+(?:-\d+)?)。\s*/i, '$1 $2. ');
+    }
+    return out;
+  }
+
+  function sendTranslate(texts) {
+    if (!texts || !texts.length) return Promise.resolve({ ok: true, translations: [] });
+    if (!hasChrome) {
+      return Promise.resolve({ ok: false, error: '请在扩展中打开本页面（chrome-extension://…/pdf-reader.html）' });
+    }
+
+    const protectedItems = texts.map((t) => protectTechnicalTerms(t));
+    const payload = protectedItems.map((p) => p.text);
+
+    return sendTranslateRaw(payload).then((res) => {
+      if (res && res.ok && Array.isArray(res.translations)) {
+        res.translations = res.translations.map((tr, i) => {
+          const restore = protectedItems[i] ? protectedItems[i].restore : (x) => x;
+          return restore(tr);
+        });
+      }
+      return res;
+    });
+  }
+
+  function sendTranslateRaw(texts) {
+    if (!texts || !texts.length) return Promise.resolve({ ok: true, translations: [] });
+    if (!hasChrome) {
+      return Promise.resolve({ ok: false, error: '请在扩展中打开本页面（chrome-extension://…/pdf-reader.html）' });
+    }
+
+    return new Promise((resolve) => {
+      let finished = false;
+      const timer = setTimeout(() => {
+        if (finished) return;
+        finished = true;
+        resolve({ ok: false, error: '翻译接口超时（25 秒）' });
+      }, 25000);
+
+      try {
+        chrome.runtime.sendMessage(
+          { type: 'translate', texts, targetLang: state.settings.targetLang || 'zh-CN' },
+          (res) => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            if (chrome.runtime.lastError) {
+              resolve({ ok: false, error: chrome.runtime.lastError.message || '扩展消息通道失败' });
+              return;
+            }
+            resolve(res || { ok: false, error: '翻译接口没有返回结果' });
+          }
+        );
+      } catch (e) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({ ok: false, error: (e && e.message) || String(e) });
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * PDF 加载
+   * ------------------------------------------------------------------ */
+  function clearPdfState() {
+    state.pageData.clear();
+    state.translated.clear();
+    state.pageJobs.clear();
+    clearTimeout(state.prefetchTimer);
+  }
+
+  async function openPdfTask(task, name) {
+    state.loading = true;
+    state.opening = true;
+    setTransStatus('正在打开 PDF…', 'busy');
+    setFoot('正在解析 PDF 结构…');
+    try {
+      if (state.pdfDoc) {
+        try { await state.pdfDoc.destroy(); } catch (e) { /* ignore */ }
+      }
+      state.pdfDoc = null;
+      clearPdfState();
+
+      const doc = await task.promise;
+      state.pdfDoc = doc;
+      state.numPages = doc.numPages || 0;
+      state.currentPage = 1;
+      state.loading = false;
+
+      document.body.classList.remove('no-pdf');
+      document.body.classList.add('has-pdf');
+      el.emptyState.setAttribute('aria-hidden', 'true');
+      updateFileMeta(name);
+      updateNav();
+      setFoot('第 1 页加载中…');
+      setTransStatus('正在准备第 1 页…', 'busy');
+
+      await goToPage(1, { force: true, fromLoad: true });
+      state.opening = false;
+      updateNav();
+    } catch (e) {
+      state.loading = false;
+      state.opening = false;
+      state.pdfDoc = null;
+      setTransStatus('打开失败', 'err');
+      setFoot('可以重新选择 PDF 文件');
+      toast('打开 PDF 失败：' + ((e && e.message) || e), 6500);
+      el.emptyState.removeAttribute('aria-hidden');
+      document.body.classList.add('no-pdf');
+      document.body.classList.remove('has-pdf');
+      updateFileMeta('');
+      updateNav();
+    }
+  }
+
+  async function loadFile(file) {
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name || '') && file.type !== 'application/pdf') {
+      toast('请选择 PDF 文件');
+      return;
+    }
+    if (state.loading) return;
+    let data;
+    try {
+      data = new Uint8Array(await file.arrayBuffer());
+    } catch (e) {
+      toast('读取本地 PDF 失败：' + ((e && e.message) || e), 6000);
+      return;
+    }
+    if (!data.byteLength) {
+      toast('这个 PDF 文件是空的');
+      return;
+    }
+
+    const task = pdfjsLib.getDocument({
+      data,
+      isEvalSupported: false,
+      // pdf.js 的字体/字符映射资源不在扩展内时，标准字体仍能回退渲染
+      useSystemFonts: true
+    });
+    openPdfTask(task, file.name || 'PDF 文档');
+  }
+
+  async function loadUrl(url, name) {
+    if (!url) return;
+    if (/^file:/i.test(url)) {
+      toast('浏览器不允许扩展页面直接读取 file:// 路径。请点“打开 PDF”选择本地文件。', 7000);
+      return;
+    }
+    if (!/^https?:\/\//i.test(url) && !/^blob:/i.test(url) && !/^data:/i.test(url)) {
+      toast('PDF 地址需要是 http(s)、blob 或 data URL');
+      return;
+    }
+    if (state.loading) return;
+    const task = pdfjsLib.getDocument({
+      url,
+      isEvalSupported: false,
+      useSystemFonts: true
+    });
+    openPdfTask(task, name || (() => {
+      try { return decodeURIComponent(new URL(url).pathname.split('/').pop() || 'PDF 文档'); }
+      catch (e) { return 'PDF 文档'; }
+    })());
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 文本坐标 → 行 / 段落
+   * ------------------------------------------------------------------ */
+
+  function estimateWidth(text, font) {
+    let w = 0;
+    for (const ch of Array.from(text || '')) {
+      if (isCjk(ch)) w += font * 1.0;
+      else if (/\s/.test(ch)) w += font * 0.28;
+      else if (/[ilI1.,;:!'"|]/.test(ch)) w += font * 0.32;
+      else if (/[MW@#%&]/.test(ch)) w += font * 0.88;
+      else w += font * 0.56;
+    }
+    return w;
+  }
+
+  function makeItems(textContent, viewport) {
+    const items = [];
+    const source = (textContent && textContent.items) || [];
+    let index = 0;
+
+    for (const raw of source) {
+      if (!raw || typeof raw.str !== 'string' || !raw.str.trim()) continue;
+      const tr = raw.transform || [1, 0, 0, 1, 0, 0];
+      const tx = tr[4];
+      const ty = tr[5];
+      let vx = tx;
+      let vy = ty;
+      try {
+        const pt = viewport.convertToViewportPoint(tx, ty);
+        vx = pt[0];
+        vy = pt[1];
+      } catch (e) { /* 非标准页面，退回 PDF 坐标 */ }
+
+      const font = Math.max(1, Math.abs(tr[0]) || raw.height || 10);
+      const h = Math.max(1, raw.height || font);
+      const width = Math.max(0, raw.width || estimateWidth(raw.str, font));
+
+      items.push({
+        index: index++,
+        str: raw.str.replace(/\u0000/g, ''),
+        x: vx,
+        y: vy,
+        right: vx + width,
+        top: vy - h * 0.92,
+        bottom: vy + h * 0.18,
+        font,
+        h,
+        width
+      });
+    }
+    return items;
+  }
+
+  function joinLineItems(items) {
+    const list = items.slice().sort((a, b) => a.x - b.x);
+    let text = '';
+    let prev = null;
+    for (const it of list) {
+      const s = it.str;
+      if (!s) continue;
+      if (!text) {
+        text = s;
+      } else {
+        const gap = it.x - (prev ? prev.right : it.x);
+        const needSpace = gap > Math.max(1.2, Math.min(it.h, prev ? prev.h : it.h) * 0.16);
+        const noSpaceBefore = /^[.,;:!?%)\]}>]/.test(s);
+        const noSpaceAfter = /[\s\-/(\[{<]$/.test(text);
+        if (needSpace && !noSpaceBefore && !noSpaceAfter) text += ' ';
+        text += s;
+      }
+      prev = it;
+    }
+    return text.replace(/\s+/g, ' ').trim();
+  }
+
+  function groupLines(items) {
+    const sorted = items.slice().sort((a, b) => (a.top - b.top) || (a.x - b.x));
+    const lines = [];
+
+    for (const item of sorted) {
+      let line = null;
+
+      for (let i = lines.length - 1; i >= 0 && i >= lines.length - 8; i--) {
+        const cand = lines[i];
+        const dy = Math.abs(item.y - cand.baseline);
+        const refH = Math.max(cand.font, item.font);
+        const minGap = Math.max(9, refH * 2.8);
+
+        if (dy <= Math.max(2.2, refH * 0.45)) {
+          // 同一行：太远的两个标签不能被拼成一行（例如图里的 Delay / BOR）
+          if (item.x - cand.right <= minGap && item.right >= cand.left - minGap) {
+            line = cand;
+            break;
+          }
+          continue;
+        }
+
+        // 上标/下标：字更小、横向落在主行内、纵向距离不超过约两个字号
+        if (item.h < cand.font * 0.82 && dy <= cand.font * 1.9 &&
+            item.x >= cand.left - 2 && item.x <= cand.right + 2) {
+          line = cand;
+          break;
+        }
+      }
+
+      if (!line) {
+        line = {
+          items: [],
+          text: '',
+          left: item.x,
+          right: item.right,
+          top: item.top,
+          bottom: item.bottom,
+          baseline: item.y,
+          font: item.font,
+          height: item.h
+        };
+        lines.push(line);
+      }
+
+      line.items.push(item);
+      line.left = Math.min(line.left, item.x);
+      line.right = Math.max(line.right, item.right);
+      line.top = Math.min(line.top, item.top);
+      line.bottom = Math.max(line.bottom, item.bottom);
+      line.font = Math.max(line.font, item.font);
+      line.height = Math.max(line.bottom - line.top, line.font * 1.05);
+      line.text = joinLineItems(line.items);
+    }
+
+    return lines
+      .map((l) => {
+        l.text = cleanText(joinLineItems(l.items));
+        l.width = Math.max(0, l.right - l.left);
+        l.bullet = /^[•·▪◦‣\-–—]\s*/.test(l.text);
+        l.heading = l.font >= 10.4 && l.text.length <= 90 && !/[.!?…]$/.test(l.text);
+        l.caption = /^(Figure|Table|NOTE|Note|Example|CAUTION|WARNING)\b/i.test(l.text);
+        l.labelish = l.font < 9.2 && l.text.length <= 110 && !isCompleteSentence(l.text);
+        l.boilerplate = isBoilerplate(l.text, l.top);
+        return l;
+      })
+      .filter((l) => l.text && l.width > 2)
+      .sort((a, b) => (a.top - b.top) || (a.left - b.left));
+  }
+
+  function isBoilerplate(text, top) {
+    const t = text.trim();
+    if (/^www\.ti\.com$/i.test(t)) return true;
+    if (/^SLAU\d+/i.test(t)) return true;
+    if (/^Submit Documentation Feedback$/i.test(t)) return true;
+    if (/^Copyright ©/i.test(t)) return true;
+    if (/^All rights reserved/i.test(t)) return true;
+    if (/^\d{1,4}$/.test(t)) return true;
+    if (top < 40 && /^[\d\s]+$/.test(t)) return true;
+    return false;
+  }
+
+  function joinBlockText(lines) {
+    let text = '';
+    for (const line of lines) {
+      let t = cleanText(line.text);
+      if (!t) continue;
+      if (!text) {
+        text = t;
+      } else if (/[‐-]$/.test(text) && /^[a-z]/.test(t)) {
+        text = text.replace(/[‐-]$/, '') + t;
+      } else {
+        text += ' ' + t;
+      }
+    }
+    return cleanText(text);
+  }
+
+  function isCompleteSentence(text) {
+    return /[.!?…](["'”’)\]]*)$/.test(cleanText(text));
+  }
+
+  function splitSentences(text) {
+    // 先保护缩写、编号、小数、版本号，再按句末标点切分。
+    const marks = [];
+    let protectedText = String(text || '');
+    const protect = (re) => {
+      protectedText = protectedText.replace(re, (m) => {
+        const token = `\u0001${marks.length}\u0002`;
+        marks.push(m);
+        return token;
+      });
+    };
+    protect(/\b(?:Mr|Mrs|Ms|Dr|Prof|Fig|Figs|Eq|Eqs|No|Nos|Inc|Ltd|Co|Corp|vs|etc|e\.g|i\.e|U\.S|U\.S\.A|Rev|Sec|Ch|Art|approx|al)\./gi);
+    protect(/\b\d+\.\d+\b/g);
+    protect(/\b(?:v|V)\d+\.\d+(?:\.\d+)*\b/g);
+    protect(/\b\d+\.(?=\s|$)/g);
+
+    const parts = [];
+    let start = 0;
+    const s = protectedText;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch !== '.' && ch !== '!' && ch !== '?' && ch !== '…') continue;
+
+      let j = i + 1;
+      while (j < s.length && /["'”’)\]]/.test(s[j])) j++;
+      if (j < s.length && !/\s/.test(s[j])) continue;
+      while (j < s.length && /\s/.test(s[j])) j++;
+      if (j >= s.length) break;
+
+      const next = s[j];
+      // 句末标点后接大写/数字/引号/中文，才认为新句子开始；小写通常是缩写或续句
+      if (!/[A-Z0-9“”"'‘’\u3400-\u9fff]/.test(next)) continue;
+      parts.push(s.slice(start, i + 1));
+      start = j;
+      i = j - 1;
+    }
+    if (start < s.length) parts.push(s.slice(start));
+
+    return parts.map((p) => p.replace(/\u0001(\d+)\u0002/g, (_, n) => marks[Number(n)] || '').trim()).filter(Boolean);
+  }
+
+  function shouldSkipTranslate(text) {
+    const t = cleanText(text);
+    if (!t) return true;
+    if (t.length < 2) return true;
+    if (/^[\d\s.,:;()\-–—/]+$/.test(t)) return true;
+
+    // 纯技术标识（MCLK、PMMRSTIFG、BOR 等）保留原样，避免被机翻成奇怪的中文
+    const stripped = t.replace(/\s+[a-z]\b$/i, '').trim();
+    if (/^[A-Z][A-Z0-9_./+-]{1,}(?:\s+[A-Z][A-Z0-9_./+-]{1,})*$/.test(stripped)) return true;
+    if (/^(?:[A-Z][A-Z0-9_./+-]+|[A-Za-z]+[A-Z][A-Za-z0-9_.+-]*)$/.test(stripped)) return true;
+
+    // 两个及以上技术 token 组成的标签（SYSNMI notRST、SVSHPE SVMHVLRIFG）不送翻译
+    const words = stripped.split(/\s+/).filter(Boolean);
+    if (words.length >= 2 && words.every((w) =>
+      w.length >= 2 && /^(?:[A-Z][A-Z0-9_./+-]+|[A-Za-z]+[A-Z][A-Za-z0-9_.+-]*)$/.test(w)
+    )) return true;
+
+    if (/^[A-Z]{2,}[A-Z0-9_.-]*$/.test(t)) return true;
+    return false;
+  }
+
+  function buildBlocks(lines) {
+    const blocks = [];
+    let cur = null;
+
+    const start = (line) => ({
+      lines: [line],
+      left: line.left,
+      right: line.right,
+      top: line.top,
+      bottom: line.bottom,
+      font: line.font,
+      bullet: !!line.bullet,
+      heading: !!line.heading,
+      caption: !!line.caption,
+      labelish: !!line.labelish,
+      boilerplate: !!line.boilerplate,
+      kind: 'body',
+      text: line.text,
+      complete: isCompleteSentence(line.text)
+    });
+
+    const add = (block, line) => {
+      block.lines.push(line);
+      block.left = Math.min(block.left, line.left);
+      block.right = Math.max(block.right, line.right);
+      block.top = Math.min(block.top, line.top);
+      block.bottom = Math.max(block.bottom, line.bottom);
+      block.font = Math.max(block.font, line.font);
+      block.text = joinBlockText(block.lines);
+      block.complete = isCompleteSentence(block.text);
+      return block;
+    };
+
+    const canJoin = (block, line) => {
+      if (!block || !line) return false;
+      if (block.boilerplate || line.boilerplate) return false;
+      if (block.heading || block.caption || line.heading || line.caption) return false;
+      if (line.bullet) return false;
+
+      const gap = line.top - block.bottom;
+      const sameIndent = Math.abs(line.left - block.left) <= 4.5;
+      const bulletIndent = block.bullet && line.left >= block.left + 7 && line.left <= block.left + 44;
+
+      // 图里的两行短标签（Module / PUCs、from port / wakeup logic）距离很近时合并，
+      // 但不能把上下相邻的两条信号名硬并成一段。
+      if (block.labelish && line.labelish && Math.abs(line.left - block.left) <= 8 &&
+          gap <= Math.max(8, block.font * 1.25) &&
+          (block.text.length + line.text.length) <= 42) {
+        return true;
+      }
+
+      if (block.labelish || line.labelish) return false;
+      if (!sameIndent && !bulletIndent) return false;
+      // 列表项之后回到左对齐的整段文字，是下一段，不应并进上一条 bullet
+      if (block.bullet && !bulletIndent) return false;
+
+      const fontRatio = line.font / Math.max(1, block.font);
+      if (fontRatio > 1.28 || fontRatio < 0.72) return false;
+
+      // 完整句子结束后，空行/较大的行距视为新段落；
+      // 没有句末标点时放宽行距，避免把跨行的同一句话切成两段。
+      const maxGap = block.complete
+        ? Math.max(block.font * 1.45, 14)
+        : Math.max(block.font * 2.35, 23);
+      return gap <= maxGap;
+    };
+
+    for (const line of lines) {
+      if (line.boilerplate) {
+        if (cur) { blocks.push(cur); cur = null; }
+        const b = start(line);
+        b.kind = 'boilerplate';
+        b.skip = true;
+        blocks.push(b);
+        continue;
+      }
+
+      if (!cur) {
+        cur = start(line);
+        continue;
+      }
+
+      if (canJoin(cur, line)) {
+        add(cur, line);
+      } else {
+        blocks.push(cur);
+        cur = start(line);
+      }
+    }
+    if (cur) blocks.push(cur);
+
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      b.text = joinBlockText(b.lines);
+      b.kind = b.boilerplate ? 'boilerplate'
+        : b.heading ? 'heading'
+        : b.caption ? 'caption'
+        : (b.lines.length === 1 && b.lines[0].labelish) ? 'label'
+        : (b.lines.length === 1 && b.text.length <= 96 && !isCompleteSentence(b.text)) ? 'label'
+        : 'body';
+      b.skip = b.boilerplate || shouldSkipTranslate(b.text);
+      b.complete = isCompleteSentence(b.text) || b.kind === 'heading' || b.kind === 'caption' || b.kind === 'label';
+      b.id = `p${state.currentPage || 0}-b${i}`;
+      b.width = Math.max(0, b.right - b.left);
+      b.height = Math.max(0, b.bottom - b.top);
+    }
+
+    return blocks;
+  }
+
+  async function getPageData(pageNo) {
+    if (state.pageData.has(pageNo)) return state.pageData.get(pageNo);
+    if (!state.pdfDoc) throw new Error('PDF 还没有加载');
+
+    const page = await state.pdfDoc.getPage(pageNo);
+    const viewport = page.getViewport({ scale: 1 });
+    const textContent = await page.getTextContent({ includeMarkedContent: false });
+    const items = makeItems(textContent, viewport);
+    const lines = groupLines(items);
+    const blocks = buildBlocks(lines);
+
+    const data = {
+      pageNo,
+      page,
+      width: viewport.width,
+      height: viewport.height,
+      items,
+      lines,
+      blocks,
+      translatedComplete: false,
+      renderScale: 0
+    };
+    // buildBlocks 里临时用了 currentPage；这里统一修正 block id
+    data.blocks.forEach((b, i) => { b.id = `p${pageNo}-b${i}`; });
+
+    state.pageData.set(pageNo, data);
+    return data;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 渲染
+   * ------------------------------------------------------------------ */
+
+  function chooseRenderScale(page) {
+    const v = page.getViewport({ scale: 1 });
+    // 以约 1400px 的页面宽度为目标，既能保持文字清晰，也不会让大页 PDF 吃掉太多内存
+    return clamp(1400 / Math.max(1, v.width), 1.25, 2.25);
+  }
+
+  async function renderBase(canvas, page) {
+    const scale = chooseRenderScale(page);
+    const viewport = page.getViewport({ scale });
+    canvas.width = Math.floor(viewport.width);
+    canvas.height = Math.floor(viewport.height);
+    canvas.style.width = '100%';
+    canvas.style.height = 'auto';
+    const ctx = canvas.getContext('2d', { alpha: false });
+    ctx.save();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    await page.render({ canvasContext: ctx, viewport, background: '#ffffff' }).promise;
+    ctx.restore();
+    return scale;
+  }
+
+  function renderPage(data, token) {
+    // PDF.js 不允许同一个 canvas 同时存在两个 render task。
+    // 快速翻页时上一页可能还没画完，这里用串行队列把整次渲染（左页+右页）排队。
+    const job = () => renderPageNow(data, token);
+    const next = state.renderChain.then(job, job);
+    state.renderChain = next.catch(() => {});
+    return next;
+  }
+
+  async function renderPageNow(data, token) {
+    if (!data) return;
+    const scale = await renderBase(el.leftCanvas, data.page);
+    if (token !== state.pageToken) return;
+    data.renderScale = scale;
+
+    // 右页不重复 render 同一个 PDFPageProxy（某些 PDF 页重复 render 会卡住），
+    // 直接把左页已渲染好的位图拷贝过去，既更快也完全保持图片/线条原貌。
+    el.rightCanvas.width = el.leftCanvas.width;
+    el.rightCanvas.height = el.leftCanvas.height;
+    el.rightCanvas.style.width = '100%';
+    el.rightCanvas.style.height = 'auto';
+    const rightCtx = el.rightCanvas.getContext('2d', { alpha: false });
+    rightCtx.fillStyle = '#ffffff';
+    rightCtx.fillRect(0, 0, el.rightCanvas.width, el.rightCanvas.height);
+    rightCtx.drawImage(el.leftCanvas, 0, 0);
+
+    el.rightOverlay.width = el.rightCanvas.width;
+    el.rightOverlay.height = el.rightCanvas.height;
+
+    drawOverlay(data, state.translated.get(data.pageNo), scale);
+  }
+
+  function drawOverlay(data, transMap, scale) {
+    const canvas = el.rightOverlay;
+    if (!canvas || !data || !data.renderScale) return;
+    if (!transMap) {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+
+    const s = scale || data.renderScale || 1;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    for (const block of data.blocks) {
+      if (!block || block.skip) continue;
+      const tr = transMap.get(block.id);
+      if (!tr || !String(tr).trim()) continue;
+
+      // 1) 只擦掉这一段的英文文字区域，图片、线条、页框都不动
+      ctx.save();
+      ctx.fillStyle = '#ffffff';
+      const pad = Math.max(1, s * 0.75);
+      for (const line of block.lines) {
+        const w = Math.max(0, line.width * s);
+        const h = Math.max(1, line.height * s);
+        ctx.fillRect(line.left * s - pad, line.top * s - pad, w + pad * 2, h + pad * 2);
+      }
+      ctx.restore();
+
+      // 2) 在原来的段落框里写中文，必要时缩小字号，使其贴近原版位置
+      drawBlockTranslation(ctx, block, String(tr), s);
+    }
+  }
+
+  function tokenizeForWrap(text) {
+    const tokens = [];
+    let word = '';
+    for (const ch of Array.from(String(text || ''))) {
+      if (isCjk(ch) || /[，。！？；：、（）【】《》“”‘’…—·]/.test(ch)) {
+        if (word) { tokens.push(word); word = ''; }
+        tokens.push(ch);
+      } else if (/\s/.test(ch)) {
+        if (word) { tokens.push(word); word = ''; }
+        tokens.push(' ');
+      } else {
+        word += ch;
+      }
+    }
+    if (word) tokens.push(word);
+    return tokens;
+  }
+
+  function wrapText(ctx, text, maxWidth) {
+    const tokens = tokenizeForWrap(text);
+    const lines = [];
+    let line = '';
+    for (const token of tokens) {
+      if (token === '\n') {
+        if (line.trim()) lines.push(line.trim());
+        line = '';
+        continue;
+      }
+      const next = line + token;
+      if (line && ctx.measureText(next).width > maxWidth) {
+        lines.push(line.trimEnd());
+        line = token === ' ' ? '' : token;
+      } else {
+        line = next;
+      }
+    }
+    if (line.trim()) lines.push(line.trim());
+    return lines.length ? lines : [''];
+  }
+
+  function drawBlockTranslation(ctx, block, text, s) {
+    const x = block.left * s;
+    const top = Math.max(0, block.top * s);
+    const maxWidth = Math.max(18, block.width * s);
+    const sourceSize = Math.max(5.5, block.font) * s;
+    const baseSize = Math.max(8, sourceSize * (block.kind === 'label' ? 0.92 : 0.96));
+    const minSize = Math.max(7, baseSize * 0.54);
+    const maxHeight = Math.max(baseSize * 1.32, block.height * s + baseSize * 0.72);
+
+    let fontSize = baseSize;
+    let lines = [];
+    for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
+      ctx.font = `${block.kind === 'heading' ? '700' : block.kind === 'label' ? '500' : '400'} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
+      lines = wrapText(ctx, text, maxWidth);
+      const total = lines.length * fontSize * 1.28;
+      if (total <= maxHeight || fontSize <= minSize + 0.01) break;
+    }
+
+    const lineHeight = fontSize * 1.28;
+    const maxLines = Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
+    const color = block.kind === 'heading' || block.kind === 'label' ? '#0b57d0' : '#173d66';
+
+    ctx.save();
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'left';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2, fontSize * 0.2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.94)';
+    ctx.fillStyle = color;
+
+    for (let i = 0; i < Math.min(lines.length, maxLines + 1); i++) {
+      const y = top + i * lineHeight;
+      if (y > el.rightCanvas.height) break;
+      const line = lines[i];
+      if (!line) continue;
+      // 白色描边保证中文压到图线/底色上时仍然可读，同时不铺满大白块
+      ctx.strokeText(line, x, y);
+      ctx.fillText(line, x, y);
+    }
+    ctx.restore();
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 逐页翻译 + 下一页预取
+   * ------------------------------------------------------------------ */
+  function getTransMap(pageNo) {
+    if (!state.translated.has(pageNo)) state.translated.set(pageNo, new Map());
+    return state.translated.get(pageNo);
+  }
+
+  function translatePage(pageNo, options) {
+    const opts = options || {};
+    if (!state.pdfDoc || pageNo < 1 || pageNo > state.numPages) return Promise.resolve();
+    if (state.pageJobs.has(pageNo)) {
+      const old = state.pageJobs.get(pageNo);
+      if (old.epoch === state.languageEpoch) return old.promise;
+    }
+
+    const epoch = state.languageEpoch;
+    if (pageNo === state.currentPage) setTransStatus(`第 ${pageNo} 页翻译中…`, 'busy');
+
+    const promise = (async () => {
+      const data = await getPageData(pageNo);
+      if (epoch !== state.languageEpoch) return;
+
+      const map = getTransMap(pageNo);
+      const blocks = data.blocks.filter((b) => !b.skip && b.text && b.text.length >= 2);
+      if (!blocks.length) {
+        data.translatedComplete = true;
+        if (pageNo === state.currentPage) {
+          drawOverlay(data, map, data.renderScale);
+          setTransStatus('本页没有可翻译文本', 'ok');
+        }
+        return;
+      }
+
+      let done = 0;
+      for (let i = 0; i < blocks.length; i += BATCH_SIZE) {
+        if (epoch !== state.languageEpoch) return;
+        const chunk = blocks.slice(i, i + BATCH_SIZE);
+        const res = await sendTranslate(chunk.map((b) => b.text));
+        if (epoch !== state.languageEpoch) return;
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || '翻译失败');
+        }
+
+        chunk.forEach((b, j) => {
+          const tr = res.translations && res.translations[j];
+          if (tr && String(tr).trim()) map.set(b.id, fixTranslation(b.text, tr));
+        });
+        done += chunk.length;
+
+        if (pageNo === state.currentPage) {
+          drawOverlay(data, map, data.renderScale);
+          setTransStatus(`翻译中 ${Math.min(done, blocks.length)} / ${blocks.length}`, 'busy');
+          setFoot(`正在翻译第 ${pageNo} 页… 已处理 ${Math.min(done, blocks.length)}/${blocks.length} 段`);
+        }
+      }
+
+      data.translatedComplete = true;
+      if (pageNo === state.currentPage) {
+        drawOverlay(data, map, data.renderScale);
+        setTransStatus('本页已翻译', 'ok');
+        setFoot(`第 ${pageNo} 页已完成；后台预取第 ${pageNo + 1} 页`);
+      }
+
+      if (opts.chain && pageNo < state.numPages) {
+        schedulePrefetch(pageNo + 1);
+      }
+    })().catch((err) => {
+      if (epoch === state.languageEpoch && pageNo === state.currentPage) {
+        setTransStatus('翻译失败', 'err');
+        setFoot('翻译接口出错：' + ((err && err.message) || err));
+        toast('第 ' + pageNo + ' 页翻译失败：' + ((err && err.message) || err), 6500);
+      }
+    }).finally(() => {
+      const entry = state.pageJobs.get(pageNo);
+      if (entry && entry.promise === promise) state.pageJobs.delete(pageNo);
+    });
+
+    state.pageJobs.set(pageNo, { promise, epoch });
+    return promise;
+  }
+
+  function schedulePrefetch(pageNo) {
+    if (!state.pdfDoc || pageNo < 1 || pageNo > state.numPages) return;
+    clearTimeout(state.prefetchTimer);
+    state.prefetchTimer = setTimeout(() => {
+      if (pageNo === state.currentPage) return;
+      translatePage(pageNo, { chain: false });
+    }, PAGE_PREFETCH_DELAY);
+  }
+
+  function maybeTranslateCurrent() {
+    if (!state.pdfDoc) return;
+    const data = state.pageData.get(state.currentPage);
+    if (!data) return;
+    const map = state.translated.get(state.currentPage);
+    if (data.translatedComplete && map) {
+      setTransStatus('本页已翻译', 'ok');
+      const next = state.pageData.get(state.currentPage + 1);
+      if (next && next.translatedComplete) setTransStatus('本页已翻译 · 下一页已就绪', 'ok');
+    } else {
+      translatePage(state.currentPage, { chain: true });
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 翻页
+   * ------------------------------------------------------------------ */
+  async function goToPage(pageNo, options) {
+    if (!state.pdfDoc) return;
+    if (state.opening && !(options && options.fromLoad)) return;
+    const target = clamp(Number(pageNo) || 1, 1, state.numPages || 1);
+    const token = ++state.pageToken;
+    state.currentPage = target;
+    updateNav();
+    setTransStatus('正在加载页面…', 'busy');
+    setFoot(`正在渲染第 ${target} 页…`);
+
+    try {
+      const data = await getPageData(target);
+      if (token !== state.pageToken) return;
+      await renderPage(data, token);
+      if (token !== state.pageToken) return;
+
+      const map = state.translated.get(target);
+      drawOverlay(data, map, data.renderScale);
+
+      if (data.translatedComplete) {
+        setTransStatus('本页已翻译', 'ok');
+        setFoot(target < state.numPages
+          ? `第 ${target} 页已翻译；后台预取第 ${target + 1} 页`
+          : `第 ${target} 页已翻译`);
+        if (target < state.numPages) schedulePrefetch(target + 1);
+      } else {
+        setTransStatus(map && map.size ? '翻译中…' : '准备翻译…', 'busy');
+        translatePage(target, { chain: true });
+      }
+
+      if (target < state.numPages) {
+        // 同时把下一页的文字布局取出来，翻页时能更快出图
+        getPageData(target + 1).catch(() => {});
+      }
+    } catch (e) {
+      if (token !== state.pageToken) return;
+      setTransStatus('页面加载失败', 'err');
+      toast('第 ' + target + ' 页加载失败：' + ((e && e.message) || e), 6000);
+    }
+  }
+
+  function nextPage() {
+    if (!state.pdfDoc || state.currentPage >= state.numPages) return;
+    goToPage(state.currentPage + 1);
+  }
+
+  function prevPage() {
+    if (!state.pdfDoc || state.currentPage <= 1) return;
+    goToPage(state.currentPage - 1);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 事件
+   * ------------------------------------------------------------------ */
+  function bindEvents() {
+    el.fileInput.addEventListener('change', () => {
+      const file = el.fileInput.files && el.fileInput.files[0];
+      el.fileInput.value = '';
+      if (file) loadFile(file);
+    });
+    el.emptyFileInput.addEventListener('change', () => {
+      const file = el.emptyFileInput.files && el.emptyFileInput.files[0];
+      el.emptyFileInput.value = '';
+      if (file) loadFile(file);
+    });
+
+    el.prevPage.addEventListener('click', prevPage);
+    el.nextPage.addEventListener('click', nextPage);
+    el.pageInput.addEventListener('change', () => goToPage(parseInt(el.pageInput.value, 10) || 1));
+    el.pageInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        goToPage(parseInt(el.pageInput.value, 10) || 1);
+      }
+    });
+
+    el.targetLang.addEventListener('change', () => {
+      saveTargetLang();
+      state.languageEpoch++;
+      state.translated.clear();
+      for (const data of state.pageData.values()) data.translatedComplete = false;
+      clearTimeout(state.prefetchTimer);
+      if (!state.pdfDoc) return;
+      drawOverlay(state.pageData.get(state.currentPage), null, 1);
+      setTransStatus('切换语言，重新翻译…', 'busy');
+      translatePage(state.currentPage, { chain: true });
+    });
+
+    el.btnSettings.addEventListener('click', () => {
+      if (hasChrome) window.open(chrome.runtime.getURL('popup/popup.html'), '_blank', 'width=430,height=720');
+      else toast('设置页只能在扩展环境中打开');
+    });
+
+    document.addEventListener('keydown', (e) => {
+      const target = e.target;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
+      if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+        e.preventDefault();
+        nextPage();
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+        e.preventDefault();
+        prevPage();
+      }
+    });
+
+    // 拖拽打开
+    window.addEventListener('dragenter', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      state.dragDepth++;
+      el.dropMask.hidden = false;
+    });
+    window.addEventListener('dragover', (e) => {
+      if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    });
+    window.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      state.dragDepth = Math.max(0, state.dragDepth - 1);
+      if (!state.dragDepth) el.dropMask.hidden = true;
+    });
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      state.dragDepth = 0;
+      el.dropMask.hidden = true;
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) loadFile(file);
+    });
+
+    window.addEventListener('resize', () => {
+      // 页面宽度变化后不需要重排 PDF，只保持画布比例；这里只重绘覆盖层
+      const data = state.pageData.get(state.currentPage);
+      if (data && data.renderScale) drawOverlay(data, state.translated.get(state.currentPage), data.renderScale);
+    });
+  }
+
+  function loadFromQuery() {
+    let q = '';
+    try { q = new URLSearchParams(location.search).get('file') || ''; } catch (e) { q = ''; }
+    if (!q) return;
+    let url = q;
+    try { url = decodeURIComponent(q); } catch (e) { /* ignore */ }
+    if (/^file:/i.test(url)) {
+      toast('已识别本地路径，但浏览器扩展不能直接读取 file://。请点击“打开 PDF”选择同一文件。', 8000);
+      return;
+    }
+    loadUrl(url);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 启动
+   * ------------------------------------------------------------------ */
+  bindEvents();
+  loadSettings();
+  updateNav();
+  setTransStatus('等待打开 PDF');
+  setFoot('快捷键：← / → 翻页；打开 PDF 后自动翻译第 1 页。');
+  setTimeout(loadFromQuery, 0);
+
+  // 暴露少量诊断信息，方便开发时检查文本块/坐标；不包含 PDF 正文以外的数据
+  window.__pdfReaderDebug = {
+    getPageData,
+    state,
+    getCurrentBlocks: () => {
+      const data = state.pageData.get(state.currentPage);
+      return data ? data.blocks : [];
+    }
+  };
+})();

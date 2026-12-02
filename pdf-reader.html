@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF 双语阅读 · 沉浸式双语翻译</title>
+  <link rel="stylesheet" href="pdf-reader.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">译</div>
+      <div class="brand-text">
+        <h1>PDF 双语阅读</h1>
+        <p id="fileMeta">逐页翻译 · 原文左 / 译文右 · 后台预取下一页</p>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <label class="btn file-btn">
+        <span>打开 PDF</span>
+        <input id="fileInput" type="file" accept=".pdf,application/pdf" hidden />
+      </label>
+
+      <div class="nav-group" title="逐页阅读">
+        <button id="prevPage" class="icon-btn" type="button" aria-label="上一页">←</button>
+        <input id="pageInput" class="page-input" type="number" min="1" value="1" aria-label="页码" />
+        <span class="page-total">/ <span id="pageCount">--</span></span>
+        <button id="nextPage" class="icon-btn" type="button" aria-label="下一页">→</button>
+      </div>
+
+      <label class="inline-select">
+        <span>译为</span>
+        <select id="targetLang">
+          <option value="zh-CN">简体中文</option>
+          <option value="zh-TW">繁體中文</option>
+          <option value="en">English</option>
+          <option value="ja">日本語</option>
+          <option value="ko">한국어</option>
+          <option value="fr">Français</option>
+          <option value="de">Deutsch</option>
+          <option value="es">Español</option>
+          <option value="ru">Русский</option>
+          <option value="pt">Português</option>
+          <option value="it">Italiano</option>
+          <option value="ar">العربية</option>
+          <option value="th">ไทย</option>
+          <option value="vi">Tiếng Việt</option>
+          <option value="id">Bahasa Indonesia</option>
+          <option value="tr">Türkçe</option>
+          <option value="hi">हिन्दी</option>
+        </select>
+      </label>
+
+      <button id="btnSettings" class="link-btn" type="button" title="打开翻译引擎设置">设置</button>
+    </div>
+  </header>
+
+  <main class="reader" id="reader">
+    <section class="page-panel">
+      <div class="page-head">
+        <span class="page-kicker">SOURCE</span>
+        <span class="page-title">原文</span>
+        <span class="page-no" id="leftPageNo">第 1 页</span>
+      </div>
+      <div class="page-stack" id="leftStack">
+        <canvas id="leftCanvas" class="page-canvas"></canvas>
+      </div>
+    </section>
+
+    <div class="divider" aria-hidden="true"></div>
+
+    <section class="page-panel">
+      <div class="page-head">
+        <span class="page-kicker">TRANSLATION</span>
+        <span class="page-title">译文</span>
+        <span class="page-no" id="rightPageNo">第 1 页</span>
+        <span class="status-chip" id="transStatus">等待打开 PDF</span>
+      </div>
+      <div class="page-stack" id="rightStack">
+        <canvas id="rightCanvas" class="page-canvas"></canvas>
+        <canvas id="rightOverlay" class="overlay-canvas"></canvas>
+      </div>
+    </section>
+  </main>
+
+  <div id="emptyState" class="empty-state">
+    <div class="empty-icon">PDF</div>
+    <h2>在浏览器里读原文，右边看译文</h2>
+    <p>逐页翻译，自动预取下一页；图片和图表尽量保持原貌，图内文字标签按原坐标替换为译文。</p>
+    <div class="empty-actions">
+      <label class="btn primary">
+        选择本地 PDF
+        <input id="emptyFileInput" type="file" accept=".pdf,application/pdf" hidden />
+      </label>
+      <span class="empty-hint">或把 PDF 拖到窗口任意位置</span>
+    </div>
+    <p class="empty-note">本地文件只在本机浏览器中解析，不会上传 PDF 文件。</p>
+  </div>
+
+  <div id="dropMask" class="drop-mask" hidden>
+    <div class="drop-card">松开鼠标，用双语阅读器打开这个 PDF</div>
+  </div>
+
+  <footer class="footbar">
+    <span id="footStatus">快捷键：← / → 翻页；打开 PDF 后自动翻译第 1 页。</span>
+    <span class="foot-tip">图片/图表原样保留；能提取到文字层的图内标签会随页翻译。</span>
+  </footer>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="pdfjs/pdf.min.js"></script>
+  <script src="pdf-reader.js"></script>
+</body>
+</html>

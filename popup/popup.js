@@ -27,6 +27,7 @@ const el = {
   btnTest: $('btnTest'),
   btnClear: $('btnClear'),
   btnDiag: $('btnDiag'),
+  btnPdf: $('btnPdf'),
   diagOut: $('diagOut'),
   status: $('status')
 };
@@ -129,6 +130,10 @@ el.btnRestore.addEventListener('click', async () => {
   const res = await sendToActiveTab({ type: 'reset' });
   if (res && res.ok) setStatus('已恢复原文', 'ok');
   else setStatus((res && res.error) || '操作失败', 'err');
+});
+
+el.btnPdf.addEventListener('click', () => {
+  window.open(chrome.runtime.getURL('pdf-reader.html'), '_blank');
 });
 
 el.btnTest.addEventListener('click', async () => {
