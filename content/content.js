@@ -248,9 +248,44 @@
       const hasMax = cs.maxHeight !== 'none' && Number.isFinite(maxH) && maxH > 0 && rect.height >= maxH - 2;
       if (!/hidden|clip/.test(cs.overflowY) && !clamp && !hasMax) return null;
       if (el.scrollHeight <= el.clientHeight + 8 && !clamp && !hasMax) return null;
-      if (getText(el).length < 300) return null;
+      // 8 字以下的短标签/按钮不当作折叠正文；80 字以上才可能是答案预览
+      if (getText(el).length < 80) return null;
       return el;
     } catch (e) { return null; }
+  }
+
+  /* 元素自己没设 overflow，但外层预览卡片是固定高度 + hidden：
+     这时答案全文也在 DOM 里，只是被卡片裁掉了，同样只能翻可见前缀。 */
+  function clipBoxForText(el) {
+    try {
+      let found = null;
+      let cur = el.parentElement;
+      for (let i = 0; i < 8 && cur; i++, cur = cur.parentElement) {
+        if (!cur.getBoundingClientRect) continue;
+        const rect = cur.getBoundingClientRect();
+        if (!rect.height || rect.height > 600) continue;
+        const cs = getComputedStyle(cur);
+        if (!/hidden|clip/.test(cs.overflowY)) continue;
+        if (cur.clientHeight + 4 < cur.scrollHeight) found = cur;
+      }
+      return found;
+    } catch (e) { return null; }
+  }
+
+  let measureCanvas = null;
+  let measureCtx = null;
+  /* 被 overflow:hidden/nowrap 裁掉时，Range.getClientRects() 只返回“可见那截”，
+     量不出后半句还有多宽。用离屏 canvas 按同样字体量全文/前缀宽度。 */
+  function textWidthOf(node, text) {
+    try {
+      if (!measureCanvas) {
+        measureCanvas = document.createElement('canvas');
+        measureCtx = measureCanvas.getContext('2d');
+      }
+      const cs = getComputedStyle(node.parentElement);
+      measureCtx.font = [cs.fontStyle, cs.fontVariant, cs.fontWeight, cs.fontSize, cs.fontFamily].join(' ');
+      return measureCtx.measureText(text).width + (parseFloat(cs.letterSpacing) || 0) * text.length;
+    } catch (e) { return 0; }
   }
 
   function visibleText(el, box) {
@@ -275,6 +310,27 @@
         if (rects.length) {
           const first = rects[0];
           const last = rects[rects.length - 1];
+          let nowrap = false;
+          try { nowrap = getComputedStyle(node.parentElement).whiteSpace === 'nowrap'; } catch (e) {}
+          if (nowrap && first.top < bottom - 1 && first.left < right) {
+            // nowrap 行：Range 宽度被裁到容器边缘，改用 canvas 量完整宽度
+            const avail = right - first.left;
+            const full = node.nodeValue;
+            if (textWidthOf(node, full) <= avail + 1) {
+              out.push(full);
+            } else {
+              let lo = 1, hi = full.length, best = 0;
+              while (lo <= hi) {
+                const mid = Math.floor((lo + hi) / 2);
+                if (textWidthOf(node, full.slice(0, mid)) <= avail + 1) { best = mid; lo = mid + 1; }
+                else { hi = mid - 1; }
+              }
+              if (best > 0) out.push(full.slice(0, best));
+              break;
+            }
+            node = walker.nextNode();
+            continue;
+          }
           if (last.bottom <= bottom && last.right <= right) {
             out.push(node.nodeValue);
           } else if (first.top < bottom - 1 && first.left < right) {
@@ -340,6 +396,26 @@
     const total = cjk + foreign;
     if (total < 100) return false;
     return foreign / total > 0.35;
+  }
+
+  /* 末尾带 (more) 的答案预览：它不是普通单行单元格，译文必须另起一段，
+     不能 inline 跟在被 nowrap 裁掉的原文后面（那样会被裁没）。 */
+  function hasMoreMarker(el) {
+    try {
+      const re = /(?:\(|（)?\s*(?:more|show more|read more|see more|load more|展开|更多|查看更多|更多的)\s*(?:\)|）)?\s*$/i;
+      if (re.test(getText(el))) return true;
+      let next = el.nextElementSibling;
+      for (let i = 0; i < 2 && next; i++, next = next.nextElementSibling) {
+        if (re.test((next.innerText || '').trim())) return true;
+      }
+      let p = el.parentElement;
+      for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
+        const pt = getText(p);
+        // 父级只比它多一点点文字时，才认为 (more) 是这段的尾巴，避免把整张卡片误判
+        if (pt.length <= getText(el).length + 80 && re.test(pt)) return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
   }
 
   function isTranslatable(el, text) {    if (!text || text.length < 4) return false;
@@ -639,14 +715,22 @@
 
     let text = getText(el);
     const vbox = visibleOnlyBox(el);
-    if (vbox) {
-      // 折叠预览：只翻看得见的那几行，后面的隐藏正文先不动
-      text = visibleText(el, vbox);
+    const textClip = vbox || clipBoxForText(el);
+    const previewMode = !!textClip || hasMoreMarker(el);
+    if (textClip) {
+      // 折叠预览/外层固定高度裁剪：只翻看得见的那段，隐藏正文先不动
+      text = visibleText(el, textClip);
+      if (text.length < 4) return false;
+    } else if (previewMode) {
+      // (more) 预览正文：原文可能被 nowrap/外层卡片裁掉，只取可见前缀；
+      // 渲染时走 block，并由 renderSpan 把它移到裁剪盒外面。
+      text = visibleText(el, clippingBoxOf(el) || el);
       if (text.length < 4) return false;
     }
+    if (previewMode) el.setAttribute('data-itt-preview', '1');
     try {
       const cs = getComputedStyle(el);
-      if (isCompactLine(el, cs)) {
+      if (!previewMode && isCompactLine(el, cs)) {
         const ct = compactText(el, text);
         if (!ct) return false;
         text = ct;
@@ -871,6 +955,9 @@
      译文按块追加会溢出到下一行、叠成一团；改成同一行内联显示，排版不动。 */
   function isCompactLine(el, cs) {
     try {
+      // QQ 收件箱第一次翻译后会把行高从 28px 撑到两行；不能因为行变高就
+      // 丢掉“单行列表”的判定，否则第二轮会把隐藏正文整块再翻一遍。
+      if (el.hasAttribute && el.hasAttribute('data-itt-qq')) return true;
       const r = el.getBoundingClientRect();
       let inCompactRow = false;
       let p = el.parentElement;
@@ -977,14 +1064,13 @@
 
   /* 列表行里只翻可见的第一行，避免把隐藏的整封正文一起翻成几百字的大块 */
   function compactText(el, fullText) {
-    if (fullText && fullText.length <= 500) return fullText;
-    // QQ 收件箱 .mail-text 里同时塞了主题和正文预览。这里只取第一段（主题），
-    // 不翻预览正文，避免译文把 QQ 已经渲染出来的预览覆盖掉。
+    // QQ 收件箱 .mail-text 里同时塞了主题和正文预览，甚至还有被 nowrap 裁掉的
+    // 后半段正文。必须先按屏幕可见区域取字，不能因为 fullText<=500 就整块翻。
     try {
       const row = el.closest && el.closest('.mail-list-page-item');
       if (row && /mail-text/.test(el.className || '')) {
         const vt = visibleText(el, el);
-        if (vt.length >= 4) return vt.slice(0, 120);
+        if (vt.length >= 4) return vt;
         for (const c of el.children) {
           const t = (c.innerText || '').trim();
           if (t.length < 4) continue;
@@ -999,6 +1085,7 @@
         return '';
       }
     } catch (e) { /* ignore */ }
+    if (fullText && fullText.length <= 500) return fullText;
     const line = firstLineText(el);
     if (line && line.length <= 500) return line;
     // innerText 被 nowrap/隐藏正文糊成一行时，退到第一个矮的、有文字的子元素
@@ -1016,6 +1103,25 @@
       }
     } catch (e) { /* ignore */ }
     return '';
+  }
+
+  /* 段落被裁剪时，译文不能只放在它自己后面：如果裁剪发生在更外层（Quora 的
+     预览卡、固定高度的答案容器），放在里层照样会被裁掉。找到真正裁剪它、
+     高度又不超过一屏的最近外层，把译文放到该外层后面。 */
+  function clippingBoxOf(el) {
+    try {
+      let found = null;
+      let cur = el;
+      for (let i = 0; i < 8 && cur && cur !== document.body; i++, cur = cur.parentElement) {
+        const cs = getComputedStyle(cur);
+        const r = cur.getBoundingClientRect();
+        if (r.height > 700) continue;
+        if (/hidden|clip|auto|scroll/.test(cs.overflowY) && cur.clientHeight + 4 < cur.scrollHeight) {
+          found = cur;
+        }
+      }
+      return found;
+    } catch (e) { return null; }
   }
 
   function renderSpan(el, text) {
@@ -1039,12 +1145,14 @@
     span.className = TR_CLASS;
     span.textContent = text;
     if (el.getAttribute('data-itt-tok')) span.setAttribute('data-itt-tok', el.getAttribute('data-itt-tok'));
-    const compactLine = isCompactLine(el, cs);
+    const compactLine = isCompactLine(el, cs) && el.getAttribute('data-itt-preview') !== '1';
     const qqRow = el.closest && el.closest('.mail-list-page-item');
     const qqMode = !!(qqRow && /mail-text/.test(el.className || ''));
+    const previewMode = el.getAttribute('data-itt-preview') === '1';
     span.style.setProperty('display', (qqMode || compactLine) ? (qqMode ? 'block' : 'inline') : 'block', 'important');
     span.style.setProperty('font-size', qqMode ? '12px' : (fontSize + 'px'), 'important');
     span.style.setProperty('line-height', qqMode ? '1.4' : (compactLine ? '1.2' : '1.65'), 'important');
+    if (previewMode) span.style.setProperty('white-space', 'normal', 'important');
     if (qqMode) {
       span.style.setProperty('white-space', 'normal', 'important');
       // 译文不裁：原文可见部分多长，中文就完整显示在第二行，列表行继续跟着变高
@@ -1126,14 +1234,15 @@
     // shadow 内已在段首渲染，不要再往外挪
     if (inShadow(el)) return;
 
-    // 关键自检：容器如果是「N 行预览」这种裁剪盒（Quora 卡片常见），
-    // 追加在内部会被裁掉看不见。此时把译文挪到该块后面（实测这一层不被裁）。
+    // 关键自检：容器或外层如果是「N 行预览」这种裁剪盒（Quora 卡片常见），
+    // 追加在内部/里层后面都会被裁掉看不见。把译文挪到最外层裁剪盒之后。
     try {
-      if (el.clientHeight + 4 < el.scrollHeight && /hidden|auto|scroll/.test(cs.overflowY)) {
+      const clipBox = clippingBoxOf(el);
+      if (clipBox) {
         span.setAttribute('data-itt-sib', '1');
         if (el.getAttribute('data-itt-tok')) span.setAttribute('data-itt-tok', el.getAttribute('data-itt-tok'));
         span.style.setProperty('margin-top', '0.35em', 'important');
-        el.insertAdjacentElement('afterend', span);
+        clipBox.insertAdjacentElement('afterend', span);
         return;
       }
     } catch (e) {}
@@ -1256,6 +1365,7 @@
       el.removeAttribute('data-itt-tries');
       el.removeAttribute('data-itt-tok');
       el.removeAttribute('data-itt-gen');
+      el.removeAttribute('data-itt-preview');
     });
     stopObserver();
     hidePill();
