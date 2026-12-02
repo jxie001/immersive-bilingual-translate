@@ -13,6 +13,7 @@
 
   /* ===================== 常量 ===================== */
   const TR_CLASS = 'itt-translation';
+  const splitOriginals = new WeakMap();
   const BLOCK_TAGS = new Set([
     'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
     'TD', 'TH', 'BLOCKQUOTE', 'DD', 'DT', 'FIGCAPTION', 'CAPTION', 'SUMMARY',
@@ -783,6 +784,9 @@
       if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis' ||
             clipped || clamp === 1 || inCompactRow)) return false;
       const t = getText(el);
+      // 真实 QQ 收件箱的 .mail-text 高 144px、文字 900+，但整行只有 28px。
+      // 只要它在一行列表里，就必须按单行处理；否则会整块翻成 block，压住下面所有行。
+      if (inCompactRow && t.length >= 4) return true;
       if (t.length <= 500) return true;
       // 大块里夹着隐藏正文时，只认第一行可见文字（主题行）
       const first = firstLineText(el);
@@ -828,6 +832,7 @@
       }
       flush();
       if (segs.length < 2) return false;
+      splitOriginals.set(el, Array.from(el.childNodes).map((n) => n.cloneNode(true)));
 
       const frag = document.createDocumentFragment();
       for (const seg of segs) {
@@ -867,6 +872,25 @@
   /* 列表行里只翻可见的第一行，避免把隐藏的整封正文一起翻成几百字的大块 */
   function compactText(el, fullText) {
     if (fullText && fullText.length <= 500) return fullText;
+    // QQ 收件箱 .mail-text 里同时塞了主题和正文预览。这里只取第一段（主题），
+    // 不翻预览正文，避免译文把 QQ 已经渲染出来的预览覆盖掉。
+    try {
+      const row = el.closest && el.closest('.mail-list-page-item');
+      if (row && /mail-text/.test(el.className || '')) {
+        for (const c of el.children) {
+          const t = (c.innerText || '').trim();
+          if (t.length < 4) continue;
+          const first = t.split(/\n/).map((s) => s.trim()).filter((s) => s.length >= 4)[0] || t;
+          if (first.length <= 300) return first;
+        }
+        for (const n of el.childNodes) {
+          if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length >= 4) {
+            return n.nodeValue.trim().slice(0, 200);
+          }
+        }
+        return '';
+      }
+    } catch (e) { /* ignore */ }
     const line = firstLineText(el);
     if (line && line.length <= 500) return line;
     // innerText 被 nowrap/隐藏正文糊成一行时，退到第一个矮的、有文字的子元素
@@ -1037,10 +1061,24 @@
     if (!stats.queued && !silent) showPill('没有找到需要翻译的文本（可能是页面已为中文，或内容在特殊容器中）', 2600);
   }
 
+  function restoreSplitBlocks() {
+    try {
+      queryAllDeep('[data-itt-split]').forEach((el) => {
+        const orig = splitOriginals.get(el);
+        if (!orig) return;
+        el.textContent = '';
+        for (const n of orig) el.appendChild(n.cloneNode(true));
+        el.removeAttribute('data-itt-split');
+        splitOriginals.delete(el);
+      });
+    } catch (e) { /* ignore */ }
+  }
+
   function reset(remember) {
     active = false;
     queue = [];
     stats = { queued: 0, done: 0, failed: 0 };
+    restoreSplitBlocks();
     queryAllDeep('.' + TR_CLASS).forEach((n) => n.remove());
     queryAllDeep('.itt-spinner').forEach((n) => n.remove());
     queryAllDeep('[data-itt-done]').forEach((el) => {
