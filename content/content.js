@@ -787,8 +787,14 @@
     } catch (e) { return false; }
   }
 
-  function firstLineText(el) {
+  function inShadow(el) {
     try {
+      const root = el.getRootNode ? el.getRootNode() : null;
+      return !!(root && root !== document && root.host);
+    } catch (e) { return false; }
+  }
+
+  function firstLineText(el) {    try {
       const t = (el.innerText || '').trim();
       for (const line of t.split(/\n/)) {
         const s = line.trim();
@@ -862,6 +868,10 @@
     if (compactLine) {
       // 放在最前面，保证译文落在列表行的第一行；追加到末尾会跑到隐藏正文下面
       try { el.insertBefore(span, el.firstChild); } catch (e) { el.appendChild(span); }
+    } else if (inShadow(el)) {
+      // shadow 里的正文通常是一个固定高度/可滚动的渲染容器。追加到末尾会落在
+      // 容器底部甚至被“裁剪盒外移”挪出容器，看起来就是没翻；放到段首最稳。
+      try { el.insertBefore(span, el.firstChild); } catch (e) { el.appendChild(span); }
     } else {
       el.appendChild(span);
     }
@@ -869,6 +879,8 @@
 
     // 单行窄条：保持行内，不能再走「裁剪盒外移」那套，否则又变成块级叠行
     if (compactLine) return;
+    // shadow 内已在段首渲染，不要再往外挪
+    if (inShadow(el)) return;
 
     // 关键自检：容器如果是「N 行预览」这种裁剪盒（Quora 卡片常见），
     // 追加在内部会被裁掉看不见。此时把译文挪到该块后面（实测这一层不被裁）。
@@ -1657,7 +1669,12 @@
           shadow.push({
             host: el.tagName, cls: (typeof el.className === 'string' ? el.className.trim().slice(0, 32) : ''),
             mode: sr.mode, kids: sr.children.length, len: slen,
-            p: sr.querySelectorAll('p').length, tr: sr.querySelectorAll('.' + TR_CLASS).length
+            p: sr.querySelectorAll('p').length, tr: sr.querySelectorAll('.' + TR_CLASS).length,
+            br: sr.querySelectorAll('br').length,
+            kidsInfo: Array.from(sr.children).slice(0, 5).map((c) => Object.assign(diagEl(c), {
+              br: c.querySelectorAll('br').length,
+              kids: Array.from(c.children).slice(0, 8).map(diagEl)
+            }))
           });
           if (depth < 2) scan(sr, depth + 1);
         }
