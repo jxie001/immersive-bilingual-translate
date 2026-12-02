@@ -367,6 +367,9 @@
     if (!root || !root.children) return out;
     for (const el of Array.from(root.children)) {
       if (shouldSkipElement(el)) continue;
+      // 已经整块翻过的容器，不再往里钻：门户卡片（The Verge、BBC 等）会在翻译后
+      // 把日期/评论数重新渲染成子 span，再扫就会父块、子块各出一遍中文。
+      if (el.hasAttribute && el.hasAttribute('data-itt-done')) continue;
       if (BLOCK_TAGS.has(el.tagName)) {
         if (isCandidate(el)) {
           if (!hasForeignTr(el)) {
@@ -438,6 +441,13 @@
   function processCandidate(el) {
     if (!el || !el.isConnected) return false;
     if (!isVisible(el)) return false;
+    // 祖先整块已经翻过（或正在翻）：子块再单独翻就会在同一张卡片里重复出中文
+    if (!el.hasAttribute('data-itt-done')) {
+      let p = el.parentElement;
+      for (let i = 0; i < 8 && p; i++, p = p.parentElement) {
+        if (p.hasAttribute && p.hasAttribute('data-itt-done')) return false;
+      }
+    }
     // 新块里已经嵌着别的块的译文：不要再整块译一遍（否则同一段出两遍中文）
     if (!el.hasAttribute('data-itt-done') && hasForeignTr(el)) return false;
 
@@ -1411,8 +1421,20 @@
         }
         start();
       };
-      if (document.readyState === 'complete') setTimeout(run, 400);
-      else window.addEventListener('load', () => setTimeout(run, 400), { once: true });
+      // 不等 load：BBC、The Verge 这类门户的广告/统计脚本会把 load 拖到几十秒，
+      // 旧逻辑要等 load 完才开翻，用户看到的就是「半天不动」。DOM 就绪就先翻，
+      // 后续内容交给 MutationObserver 和看门狗补。
+      let kicked = false;
+      const kick = () => {
+        if (kicked) return;
+        kicked = true;
+        setTimeout(run, 300);
+      };
+      if (document.readyState !== 'loading') kick();
+      else {
+        document.addEventListener('DOMContentLoaded', kick, { once: true });
+        setTimeout(run, 2500); // DOMContentLoaded 被长任务拖住时的兜底
+      }
     }
   });
 })();
