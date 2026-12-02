@@ -14,6 +14,7 @@
   /* ===================== 常量 ===================== */
   const TR_CLASS = 'itt-translation';
   const splitOriginals = new WeakMap();
+  const qqOrig = new WeakMap();
   const BLOCK_TAGS = new Set([
     'P', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
     'TD', 'TH', 'BLOCKQUOTE', 'DD', 'DT', 'FIGCAPTION', 'CAPTION', 'SUMMARY',
@@ -230,6 +231,73 @@
       .replace(/[ \t]*\n[ \t]*/g, '\n')
       .replace(/\n+/g, '\n')
       .trim();
+  }
+
+  /* 页面里被 max-height/overflow:hidden 折叠起来的卡片（Quora 答案预览等）：
+     只取真正落在可视区域内的文字，别把后面隐藏的整篇答案也翻出来。 */
+  function visibleOnlyBox(el) {
+    try {
+      if (!el || el.nodeType !== 1) return null;
+      if (!BLOCK_TAGS.has(el.tagName)) return null;
+      if (el.closest && el.closest('.mail-list-page-item')) return null; // QQ 收件箱单独处理
+      const rect = el.getBoundingClientRect();
+      if (!rect.height || rect.height > 600) return null;
+      const cs = getComputedStyle(el);
+      const clamp = parseInt(cs.webkitLineClamp || '0', 10) || 0;
+      const maxH = parseFloat(cs.maxHeight);
+      const hasMax = cs.maxHeight !== 'none' && Number.isFinite(maxH) && maxH > 0 && rect.height >= maxH - 2;
+      if (!/hidden|clip/.test(cs.overflowY) && !clamp && !hasMax) return null;
+      if (el.scrollHeight <= el.clientHeight + 8 && !clamp && !hasMax) return null;
+      if (getText(el).length < 300) return null;
+      return el;
+    } catch (e) { return null; }
+  }
+
+  function visibleText(el, box) {
+    try {
+      const clip = (box || el).getBoundingClientRect();
+      const bottom = clip.bottom + 1;
+      const out = [];
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+          if (!node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+          const p = node.parentElement;
+          if (p && p.closest && p.closest('.' + TR_CLASS)) return NodeFilter.FILTER_REJECT;
+          return NodeFilter.FILTER_ACCEPT;
+        }
+      });
+      let node = walker.nextNode();
+      while (node) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const rects = range.getClientRects();
+        if (rects.length) {
+          const first = rects[0];
+          const last = rects[rects.length - 1];
+          if (last.bottom <= bottom) {
+            out.push(node.nodeValue);
+          } else if (first.top < bottom - 1) {
+            // 这一行被裁掉一半：二分出可见前缀，后面的隐藏正文不要
+            let lo = 1, hi = node.nodeValue.length, best = 0;
+            while (lo <= hi) {
+              const mid = Math.floor((lo + hi) / 2);
+              range.setStart(node, 0);
+              range.setEnd(node, mid);
+              const rs = range.getClientRects();
+              const rLast = rs[rs.length - 1];
+              if (rLast && rLast.bottom <= bottom) { best = mid; lo = mid + 1; }
+              else { hi = mid - 1; }
+            }
+            if (best > 0) out.push(node.nodeValue.slice(0, best));
+            break;
+          } else {
+            break;
+          }
+        }
+        node = walker.nextNode();
+      }
+      return out.join(' ').replace(/\s+/g, ' ').trim();
+    } catch (e) { return ''; }
   }
 
   /* 内容指纹：用来判断元素文本是否变过（页面框架重渲染后需要重新翻译） */
@@ -477,6 +545,9 @@
       // 已经整块翻过的容器，不再往里钻：门户卡片（The Verge、BBC 等）会在翻译后
       // 把日期/评论数重新渲染成子 span，再扫就会父块、子块各出一遍中文。
       if (el.hasAttribute && el.hasAttribute('data-itt-done')) continue;
+      // Quora 这类“只显示几行 + (more)”的折叠卡片：整块只翻可见部分，
+      // 不再往下钻，否则会把隐藏的整篇答案翻成一大段中文。
+      if (visibleOnlyBox(el)) { out.push(el); continue; }
       if (BLOCK_TAGS.has(el.tagName)) {
         if (isCandidate(el)) {
           if (!hasForeignTr(el)) {
@@ -559,6 +630,12 @@
     if (!el.hasAttribute('data-itt-done') && hasForeignTr(el)) return false;
 
     let text = getText(el);
+    const vbox = visibleOnlyBox(el);
+    if (vbox) {
+      // 折叠预览：只翻看得见的那几行，后面的隐藏正文先不动
+      text = visibleText(el, vbox);
+      if (text.length < 4) return false;
+    }
     try {
       const cs = getComputedStyle(el);
       if (isCompactLine(el, cs)) {
@@ -780,9 +857,8 @@
       // 只要它位于 28px 的列表行内，就按单行处理，不能因为自身高度大而放弃。
       if (r.height > 64 && !inCompactRow) return false;
       const clamp = parseInt(cs.webkitLineClamp || '0', 10) || 0;
-      const clipped = /hidden|clip/.test(cs.overflow) && r.height <= 64;
       if (!(cs.whiteSpace === 'nowrap' || cs.textOverflow === 'ellipsis' ||
-            clipped || clamp === 1 || inCompactRow)) return false;
+            clamp === 1 || inCompactRow)) return false;
       const t = getText(el);
       // 真实 QQ 收件箱的 .mail-text 高 144px、文字 900+，但整行只有 28px。
       // 只要它在一行列表里，就必须按单行处理；否则会整块翻成 block，压住下面所有行。
@@ -932,10 +1008,13 @@
     span.textContent = text;
     if (el.getAttribute('data-itt-tok')) span.setAttribute('data-itt-tok', el.getAttribute('data-itt-tok'));
     const compactLine = isCompactLine(el, cs);
-    span.style.setProperty('display', compactLine ? 'inline' : 'block', 'important');
+    const qqRow = el.closest && el.closest('.mail-list-page-item');
+    const qqMode = !!(qqRow && /mail-text/.test(el.className || ''));
+    span.style.setProperty('display', (qqMode || compactLine) ? (qqMode ? 'block' : 'inline') : 'block', 'important');
     span.style.setProperty('font-size', fontSize + 'px', 'important');
-    span.style.setProperty('line-height', compactLine ? '1.2' : '1.65', 'important');
-    if (compactLine) {
+    span.style.setProperty('line-height', qqMode ? '1.45' : (compactLine ? '1.2' : '1.65'), 'important');
+    if (qqMode) span.style.setProperty('white-space', 'normal', 'important');
+    if (compactLine && !qqMode) {
       span.style.setProperty('white-space', 'nowrap', 'important');
       // 窄条单元格：把原文也锁成单行并裁剪，否则译文会被挤到第二行、盖住下一行
       try {
@@ -965,10 +1044,39 @@
     } catch (e) {}
     if (cs.direction === 'rtl') span.setAttribute('dir', 'rtl');
 
+    if (qqMode) {
+      // QQ 收件箱参考两行样式：第一行原文（主题+预览）保持 nowrap 裁切，
+      // 中文作为第二行 block 放在下面；列表行跟着变高，不再压住下一封邮件。
+      try {
+        if (!qqOrig.has(el)) {
+          qqOrig.set(el, {
+            h: el.style.getPropertyValue('height'), hP: el.style.getPropertyPriority('height'),
+            ov: el.style.getPropertyValue('overflow'), ovP: el.style.getPropertyPriority('overflow'),
+            ws: el.style.getPropertyValue('white-space'), wsP: el.style.getPropertyPriority('white-space'),
+            to: el.style.getPropertyValue('text-overflow'), toP: el.style.getPropertyPriority('text-overflow'),
+            rh: qqRow.style.getPropertyValue('height'), rhP: qqRow.style.getPropertyPriority('height'),
+            rmin: qqRow.style.getPropertyValue('min-height'), rminP: qqRow.style.getPropertyPriority('min-height')
+          });
+        }
+        el.setAttribute('data-itt-qq', '1');
+        el.style.setProperty('height', 'auto', 'important');
+        el.style.setProperty('overflow', 'hidden', 'important');
+        el.style.setProperty('white-space', 'nowrap', 'important');
+        el.style.setProperty('text-overflow', 'ellipsis', 'important');
+        qqRow.style.setProperty('height', 'auto', 'important');
+        qqRow.style.setProperty('min-height', '28px', 'important');
+        span.style.setProperty('margin', '0', 'important');
+        span.style.setProperty('padding', '1px 0 3px', 'important');
+        el.appendChild(span);
+        applyMode(el);
+        return;
+      } catch (e) { /* fall through */ }
+    }
     if (compactLine) {
-      // 放在最前面，保证译文落在列表行的第一行；追加到末尾会跑到隐藏正文下面
-      const anchor = compactAnchor(el);
-      try { anchor.insertBefore(span, anchor.firstChild); } catch (e) { el.appendChild(span); }
+      // 单行列表也保持“原文在前、译文在后”。之前插到 firstChild 会让中文跑到
+      // Quora 标题/作者名前面，看起来像整段被替换了；追加到元素末尾才是
+      // “English ... 中文”的顺序。
+      el.appendChild(span);
     } else if (inShadow(el) && !(el.closest && el.closest('[data-itt-split]')) && text.length > 700) {
       // shadow 里的整块正文（未被拆分时）追加到末尾会落在容器底部甚至被裁掉；
       // 只有这种超长单块才放段首，拆分后的普通段落仍然“英文在上、中文在下”。
@@ -1074,11 +1182,30 @@
     } catch (e) { /* ignore */ }
   }
 
+  function restoreQQList() {
+    try {
+      queryAllDeep('[data-itt-qq]').forEach((el) => {
+        const o = qqOrig.get(el);
+        el.removeAttribute('data-itt-qq');
+        if (!o) return;
+        const row = el.closest && el.closest('.mail-list-page-item');
+        const put = (node, key, pri) => {
+          node.style.removeProperty(key);
+          if (o[key]) node.style.setProperty(key, o[key], o[pri] || '');
+        };
+        put(el, 'height', 'hP'); put(el, 'overflow', 'ovP'); put(el, 'white-space', 'wsP'); put(el, 'text-overflow', 'toP');
+        if (row) { put(row, 'height', 'rhP'); put(row, 'min-height', 'rminP'); }
+        qqOrig.delete(el);
+      });
+    } catch (e) { /* ignore */ }
+  }
+
   function reset(remember) {
     active = false;
     queue = [];
     stats = { queued: 0, done: 0, failed: 0 };
     restoreSplitBlocks();
+    restoreQQList();
     queryAllDeep('.' + TR_CLASS).forEach((n) => n.remove());
     queryAllDeep('.itt-spinner').forEach((n) => n.remove());
     queryAllDeep('[data-itt-done]').forEach((el) => {
