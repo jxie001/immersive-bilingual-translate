@@ -257,6 +257,7 @@
     try {
       const clip = (box || el).getBoundingClientRect();
       const bottom = clip.bottom + 1;
+      const right = clip.right + 1;
       const out = [];
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
         acceptNode(node) {
@@ -274,9 +275,9 @@
         if (rects.length) {
           const first = rects[0];
           const last = rects[rects.length - 1];
-          if (last.bottom <= bottom) {
+          if (last.bottom <= bottom && last.right <= right) {
             out.push(node.nodeValue);
-          } else if (first.top < bottom - 1) {
+          } else if (first.top < bottom - 1 && first.left < right) {
             // 这一行被裁掉一半：二分出可见前缀，后面的隐藏正文不要
             let lo = 1, hi = node.nodeValue.length, best = 0;
             while (lo <= hi) {
@@ -285,7 +286,7 @@
               range.setEnd(node, mid);
               const rs = range.getClientRects();
               const rLast = rs[rs.length - 1];
-              if (rLast && rLast.bottom <= bottom) { best = mid; lo = mid + 1; }
+              if (rLast && rLast.bottom <= bottom && rLast.right <= right) { best = mid; lo = mid + 1; }
               else { hi = mid - 1; }
             }
             if (best > 0) out.push(node.nodeValue.slice(0, best));
@@ -953,6 +954,8 @@
     try {
       const row = el.closest && el.closest('.mail-list-page-item');
       if (row && /mail-text/.test(el.className || '')) {
+        const vt = visibleText(el, el);
+        if (vt.length >= 4) return vt.slice(0, 120);
         for (const c of el.children) {
           const t = (c.innerText || '').trim();
           if (t.length < 4) continue;
@@ -1011,9 +1014,13 @@
     const qqRow = el.closest && el.closest('.mail-list-page-item');
     const qqMode = !!(qqRow && /mail-text/.test(el.className || ''));
     span.style.setProperty('display', (qqMode || compactLine) ? (qqMode ? 'block' : 'inline') : 'block', 'important');
-    span.style.setProperty('font-size', fontSize + 'px', 'important');
-    span.style.setProperty('line-height', qqMode ? '1.45' : (compactLine ? '1.2' : '1.65'), 'important');
-    if (qqMode) span.style.setProperty('white-space', 'normal', 'important');
+    span.style.setProperty('font-size', qqMode ? '12px' : (fontSize + 'px'), 'important');
+    span.style.setProperty('line-height', qqMode ? '1.4' : (compactLine ? '1.2' : '1.65'), 'important');
+    if (qqMode) {
+      span.style.setProperty('white-space', 'normal', 'important');
+      span.style.setProperty('max-height', '32px', 'important');
+      span.style.setProperty('overflow', 'hidden', 'important');
+    }
     if (compactLine && !qqMode) {
       span.style.setProperty('white-space', 'nowrap', 'important');
       // 窄条单元格：把原文也锁成单行并裁剪，否则译文会被挤到第二行、盖住下一行
