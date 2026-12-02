@@ -739,7 +739,7 @@
   }
 
   /* ===================== 启停 ===================== */
-  function start() {
+  function start(silent) {
     if (active) return;
     if (!document.body) return;
     active = true;
@@ -748,7 +748,7 @@
     startObserver();
     updatePill();
     pump();
-    if (!stats.queued) showPill('没有找到需要翻译的文本（可能是页面已为中文，或内容在特殊容器中）', 2600);
+    if (!stats.queued && !silent) showPill('没有找到需要翻译的文本（可能是页面已为中文，或内容在特殊容器中）', 2600);
   }
 
   function reset(remember) {
@@ -1413,13 +1413,13 @@
         // 界面语言是中文不代表内容也是中文：YouTube、X 这类站点会把 UI 本地化，
         // 正文仍是英/韩/日文。抽样看正文，外文占比够高才跳过「页面已是目标语言」的判断。
         if (lang.indexOf(base) === 0) {
-          if (base === 'zh' && pageHasForeignContent()) { start(); return; }
+          if (base === 'zh' && pageHasForeignContent()) { start(true); return; }
           if (base !== 'zh') return;
           // 正文可能还没渲染出来（YouTube 这类先出界面、后出内容），稍后再看两眼
           if (tries++ < 3) { setTimeout(run, 900); return; }
           return;
         }
-        start();
+        start(true);
       };
       // 不等 load：BBC、The Verge 这类门户的广告/统计脚本会把 load 拖到几十秒，
       // 旧逻辑要等 load 完才开翻，用户看到的就是「半天不动」。DOM 就绪就先翻，
