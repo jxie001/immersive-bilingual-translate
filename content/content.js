@@ -465,6 +465,8 @@
     if (!root || !root.children) return out;
     for (const el of Array.from(root.children)) {
       if (shouldSkipElement(el)) continue;
+      // QQ 邮箱正文：shadow 内单个 div + 很多 <br>，先拆成段落再逐段翻
+      if (el.tagName === 'DIV') splitBrBlock(el);
       // 开放 shadow root（QQ 邮箱 .xmail-html-render-shadow-wrap 的正文）：
       // document.querySelectorAll 进不去，必须显式下钻
       if (el.shadowRoot) {
@@ -622,6 +624,7 @@
 
   function scanAndQueue(root) {
     if (!root) return;
+    if (root.nodeType === 1 && root.tagName === 'DIV') splitBrBlock(root);
     // 从某个块开始补扫时（SPA 局部重渲染会直接 push 这个块），先看它自己：
     // 这块已经有译文、文字也没变，就不要再钻进去翻它的子元素，否则父块和子块
     // 会各出一遍中文（YouTube 的播放量/日期行就是这样重复的）。
@@ -794,6 +797,63 @@
     } catch (e) { return false; }
   }
 
+  /* QQ 邮箱正文是一个 div + 一堆 <br>（实测 29 个），整块翻会变成一大坨。
+     在 shadow 内把它按 <br> 拆成多个 div 段落，后续正常逐段翻译，中文就会跟在英文段后面。 */
+  function splitBrBlock(el) {
+    try {
+      if (!el || el.nodeType !== 1 || el.tagName !== 'DIV') return false;
+      if (!inShadow(el) || el.hasAttribute('data-itt-split')) return false;
+      if (el.querySelector('.' + TR_CLASS)) return false;
+      if (el.querySelector(BLOCK_SEL)) return false;
+      let brCount = 0;
+      for (const n of Array.from(el.childNodes)) {
+        if (n.nodeType === 1 && n.tagName === 'BR') brCount++;
+      }
+      if (brCount < 3) return false;
+      const fullText = getText(el);
+      if (fullText.length < 400) return false;
+
+      const segs = [];
+      let cur = [];
+      const flush = () => {
+        if (cur.some((n) => (n.nodeType === 3 && n.nodeValue.trim()) ||
+            (n.nodeType === 1 && n.tagName !== 'BR' && (n.innerText || '').trim()))) {
+          segs.push(cur);
+        }
+        cur = [];
+      };
+      for (const n of Array.from(el.childNodes)) {
+        if (n.nodeType === 1 && n.tagName === 'BR') { flush(); continue; }
+        cur.push(n);
+      }
+      flush();
+      if (segs.length < 2) return false;
+
+      const frag = document.createDocumentFragment();
+      for (const seg of segs) {
+        const p = document.createElement('div');
+        p.setAttribute('data-itt-para', '1');
+        p.style.setProperty('margin', '0 0 10px 0', 'important');
+        for (const n of seg) p.appendChild(n);
+        if ((p.textContent || '').trim()) frag.appendChild(p);
+      }
+      el.textContent = '';
+      el.appendChild(frag);
+      el.setAttribute('data-itt-split', '1');
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function compactAnchor(el) {
+    // list 单元格里第一行（主题）通常是一个矮的子元素；隐藏正文会撑到 200px+，跳过
+    try {
+      for (const c of el.children) {
+        if (c.getBoundingClientRect().height <= 64 && (c.innerText || '').trim().length >= 4) return c;
+      }
+    } catch (e) { /* ignore */ }
+    return el;
+  }
+
   function firstLineText(el) {    try {
       const t = (el.innerText || '').trim();
       for (const line of t.split(/\n/)) {
@@ -807,7 +867,23 @@
   /* 列表行里只翻可见的第一行，避免把隐藏的整封正文一起翻成几百字的大块 */
   function compactText(el, fullText) {
     if (fullText && fullText.length <= 500) return fullText;
-    return firstLineText(el);
+    const line = firstLineText(el);
+    if (line && line.length <= 500) return line;
+    // innerText 被 nowrap/隐藏正文糊成一行时，退到第一个矮的、有文字的子元素
+    try {
+      for (const c of el.children) {
+        const t = (c.innerText || '').trim();
+        if (t.length < 4) continue;
+        const first = t.split(/\n/).map((s) => s.trim()).filter((s) => s.length >= 4)[0] || t;
+        if (first.length <= 500) return first;
+      }
+      for (const n of el.childNodes) {
+        if (n.nodeType === 3 && n.nodeValue && n.nodeValue.trim().length >= 4) {
+          return n.nodeValue.trim().slice(0, 500);
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return '';
   }
 
   function renderSpan(el, text) {
@@ -867,10 +943,11 @@
 
     if (compactLine) {
       // 放在最前面，保证译文落在列表行的第一行；追加到末尾会跑到隐藏正文下面
-      try { el.insertBefore(span, el.firstChild); } catch (e) { el.appendChild(span); }
-    } else if (inShadow(el)) {
-      // shadow 里的正文通常是一个固定高度/可滚动的渲染容器。追加到末尾会落在
-      // 容器底部甚至被“裁剪盒外移”挪出容器，看起来就是没翻；放到段首最稳。
+      const anchor = compactAnchor(el);
+      try { anchor.insertBefore(span, anchor.firstChild); } catch (e) { el.appendChild(span); }
+    } else if (inShadow(el) && !(el.closest && el.closest('[data-itt-split]')) && text.length > 700) {
+      // shadow 里的整块正文（未被拆分时）追加到末尾会落在容器底部甚至被裁掉；
+      // 只有这种超长单块才放段首，拆分后的普通段落仍然“英文在上、中文在下”。
       try { el.insertBefore(span, el.firstChild); } catch (e) { el.appendChild(span); }
     } else {
       el.appendChild(span);
