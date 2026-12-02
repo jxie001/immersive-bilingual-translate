@@ -405,17 +405,51 @@
       const re = /(?:\(|（)?\s*(?:more|show more|read more|see more|load more|展开|更多|查看更多|更多的)\s*(?:\)|）)?\s*$/i;
       if (re.test(getText(el))) return true;
       let next = el.nextElementSibling;
-      for (let i = 0; i < 2 && next; i++, next = next.nextElementSibling) {
-        if (re.test((next.innerText || '').trim())) return true;
+      for (let i = 0; i < 1 && next; i++, next = next.nextElementSibling) {
+        const nt = (next.innerText || '').trim();
+        // 只有紧挨着的短导航词才算；否则标题后面紧跟的正文预览会误伤标题
+        if (nt.length <= 24 && re.test(nt)) return true;
       }
       let p = el.parentElement;
       for (let i = 0; i < 2 && p; i++, p = p.parentElement) {
         const pt = getText(p);
         // 父级只比它多一点点文字时，才认为 (more) 是这段的尾巴，避免把整张卡片误判
-        if (pt.length <= getText(el).length + 80 && re.test(pt)) return true;
+        if (pt.length <= getText(el).length + 40 && re.test(pt)) return true;
       }
     } catch (e) { /* ignore */ }
     return false;
+  }
+
+  function isTitleLike(el, cs) {
+    try {
+      const tag = (el.tagName || '').toUpperCase();
+      if (/^H[1-6]$/.test(tag)) return true;
+      const cls = ((el.className || '') + ' ' + (el.id || '')).toLowerCase();
+      if (/(^|[\s_-])(title|headline|heading|question)([\s_-]|$)/.test(cls)) return true;
+      const fs = parseFloat(cs.fontSize) || 0;
+      const fw = parseInt(cs.fontWeight, 10) || (cs.fontWeight === 'bold' ? 700 : 0);
+      // Quora 的问题标题通常 18~22px、加粗；正文/作者名不会同时满足这两个条件
+      if (fs >= 17 && fw >= 600) return true;
+      return false;
+    } catch (e) { return false; }
+  }
+
+  function titleHost(el) {
+    try {
+      let host = el;
+      let p = el.parentElement;
+      for (let i = 0; i < 3 && p; i++, p = p.parentElement) {
+        const pcs = getComputedStyle(p);
+        if ((/flex|grid/.test(pcs.display)) && p.getBoundingClientRect().height <= 80) return p;
+        const hcs = getComputedStyle(host);
+        if (/^inline/.test(hcs.display) && /block|flow-root/.test(getComputedStyle(p).display)) {
+          host = p;
+        } else {
+          break;
+        }
+      }
+      return host;
+    } catch (e) { return el; }
   }
 
   function isTranslatable(el, text) {    if (!text || text.length < 4) return false;
@@ -534,6 +568,18 @@
       const inside = el.querySelector('.' + TR_CLASS);
       if (inside) return inside;
     }
+    // 标题译文放在标题行/块的外面，按 token 找不到时用标题标记回收，
+    // 避免同一标题在后续扫描里又渲染一遍
+    if (el.getAttribute('data-itt-title-host') === '1') {
+      try {
+        const host = titleHost(el);
+        let next = host && host.nextElementSibling;
+        for (let k = 0; k < 2 && next; k++, next = next.nextElementSibling) {
+          if (next.classList && next.classList.contains(TR_CLASS) &&
+              next.getAttribute('data-itt-title') === '1') return next;
+        }
+      } catch (e) { /* ignore */ }
+    }
     if (!tok) return null;
     // 译文可能被放到某个被裁祖先的后面，所以沿祖先链找带同一标记的兄弟 span
     let cur = el;
@@ -541,7 +587,7 @@
       let next = cur.nextElementSibling;
       for (let k = 0; k < 3 && next; k++) {
         if (next.classList && next.classList.contains(TR_CLASS) &&
-            next.getAttribute('data-itt-sib') === '1' &&
+            (next.getAttribute('data-itt-sib') === '1' || next.getAttribute('data-itt-title') === '1') &&
             next.getAttribute('data-itt-tok') === tok) return next;
         next = next.nextElementSibling;
       }
@@ -559,7 +605,7 @@
       let next = cur.nextElementSibling;
       for (let k = 0; k < 3 && next; k++) {
         if (next.classList && next.classList.contains(TR_CLASS) &&
-            next.getAttribute('data-itt-sib') === '1') next.remove();
+            (next.getAttribute('data-itt-sib') === '1' || next.getAttribute('data-itt-title') === '1')) next.remove();
         next = next.nextElementSibling;
       }
       cur = cur.parentElement;
@@ -1149,15 +1195,17 @@
     const qqRow = el.closest && el.closest('.mail-list-page-item');
     const qqMode = !!(qqRow && /mail-text/.test(el.className || ''));
     const previewMode = el.getAttribute('data-itt-preview') === '1';
-    span.style.setProperty('display', (qqMode || compactLine) ? (qqMode ? 'block' : 'inline') : 'block', 'important');
+    const titleMode = !qqMode && !previewMode && isTitleLike(el, cs);
+    const compact = compactLine && !titleMode;
+    span.style.setProperty('display', (qqMode || compact) ? (qqMode ? 'block' : 'inline') : 'block', 'important');
     span.style.setProperty('font-size', qqMode ? '12px' : (fontSize + 'px'), 'important');
-    span.style.setProperty('line-height', qqMode ? '1.4' : (compactLine ? '1.2' : '1.65'), 'important');
-    if (previewMode) span.style.setProperty('white-space', 'normal', 'important');
+    span.style.setProperty('line-height', qqMode ? '1.4' : (compact ? '1.2' : '1.65'), 'important');
+    if (previewMode || titleMode) span.style.setProperty('white-space', 'normal', 'important');
     if (qqMode) {
       span.style.setProperty('white-space', 'normal', 'important');
       // 译文不裁：原文可见部分多长，中文就完整显示在第二行，列表行继续跟着变高
     }
-    if (compactLine && !qqMode) {
+    if (compact && !qqMode) {
       span.style.setProperty('white-space', 'nowrap', 'important');
       // 窄条单元格：把原文也锁成单行并裁剪，否则译文会被挤到第二行、盖住下一行
       try {
@@ -1187,6 +1235,25 @@
     } catch (e) {}
     if (cs.direction === 'rtl') span.setAttribute('dir', 'rtl');
 
+    if (titleMode) {
+      // 标题译文必须独占一段：放到标题所在行/块的后面，而不是跟在标题英文
+      // 同一行（Quora 标题行是 flex，行内追加会被 nowrap 裁成“如何...”）
+      try {
+        const host = titleHost(el);
+        el.setAttribute('data-itt-title-host', '1');
+        if (host && host.setAttribute) host.setAttribute('data-itt-title-host', '1');
+        span.setAttribute('data-itt-title', '1');
+        span.style.setProperty('width', '100%', 'important');
+        span.style.setProperty('max-width', '100%', 'important');
+        span.style.setProperty('box-sizing', 'border-box', 'important');
+        span.style.setProperty('margin', '0.25em 0 0 0', 'important');
+        span.style.setProperty('white-space', 'normal', 'important');
+        host.insertAdjacentElement('afterend', span);
+        applyMode(el);
+        return;
+      } catch (e) { /* fall through */ }
+    }
+
     if (qqMode) {
       // QQ 收件箱参考两行样式：第一行原文（主题+预览）保持 nowrap 裁切，
       // 中文作为第二行 block 放在下面；列表行跟着变高，不再压住下一封邮件。
@@ -1215,7 +1282,7 @@
         return;
       } catch (e) { /* fall through */ }
     }
-    if (compactLine) {
+    if (compact) {
       // 单行列表也保持“原文在前、译文在后”。之前插到 firstChild 会让中文跑到
       // Quora 标题/作者名前面，看起来像整段被替换了；追加到元素末尾才是
       // “English ... 中文”的顺序。
@@ -1230,7 +1297,7 @@
     applyMode(el);
 
     // 单行窄条：保持行内，不能再走「裁剪盒外移」那套，否则又变成块级叠行
-    if (compactLine) return;
+    if (compact) return;
     // shadow 内已在段首渲染，不要再往外挪
     if (inShadow(el)) return;
 
@@ -1366,7 +1433,9 @@
       el.removeAttribute('data-itt-tok');
       el.removeAttribute('data-itt-gen');
       el.removeAttribute('data-itt-preview');
+      el.removeAttribute('data-itt-title-host');
     });
+    queryAllDeep('[data-itt-title-host]').forEach((el) => el.removeAttribute('data-itt-title-host'));
     stopObserver();
     hidePill();
     hideBubble();
