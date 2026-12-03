@@ -440,6 +440,14 @@
     if (state.settings.targetLang !== 'zh-CN') return tr;
     if (MANUAL_LABEL_TRANSLATIONS[src]) return MANUAL_LABEL_TRANSLATIONS[src];
 
+    // 表里的 000/001/010... 是取值的二进制编码，后面的 every / every 2nd
+    // 是同一个字段的枚举说明。机翻单独处理这些短行时容易把 5th 译成
+    // “五日一次”；这里按编码行统一成“每 / 每N次”，同时保留原编码。
+    const enumLine = src.match(/^([0-9]{2,4}):\s*every(?:\s+([0-9]+)(?:st|nd|rd|th))?\s*$/i);
+    if (enumLine) {
+      return `${enumLine[1]}: ${enumLine[2] ? `每${Number(enumLine[2])}次` : '每'}`;
+    }
+
     let out = tr;
     // 兜底修正短标签中常见的机翻歧义
     out = out.replace(/硼酸阴影/g, 'BOR 影子')
@@ -1010,9 +1018,14 @@
         // 也一定属于不同表格行，不能合并。
         const headerBreak = prev.last.tableHeader && !line.tableHeader;
         const rowBreak = prev.last.tableRow && line.tableRow;
+        // 说明格里的子条目（0b = / 1b = / 000: / 2 to 127: 等）必须
+        // 单独成段，不能和前一行拼成一句；否则译文会把原本分行的
+        // 取值说明连成“000: 禁用 001: 每… 010: 每2次”一整段。
+        const subEntryBreak = /^(?:[0-9a-f]+(?::[0-9a-f]+)?\s*[:=]|[0-9]+\s*(?:to|~|-)\s*[0-9]+\s*[:=]?|[01]b\s*=|0x[0-9a-f]+)/i
+          .test(cleanText(line.text));
         // 一个说明格可能很长；按最多 3 行一组重新排版，既保留可读字号，
         // 又不会把整张长表压成一大段、溢出到相邻行。
-        if (!anchorBetween && !headerBreak && !rowBreak && prev.count < 3) {
+        if (!anchorBetween && !headerBreak && !rowBreak && !subEntryBreak && prev.count < 3) {
           groupId = prev.groupId;
         }
       }
