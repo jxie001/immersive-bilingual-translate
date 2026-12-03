@@ -18,7 +18,8 @@
     displayMode: 'bilingual',
     llmBaseUrl: 'https://api.deepseek.com',
     llmModel: 'deepseek-flash',
-    llmApiKey: ''
+    llmApiKey: '',
+    customGlossary: []
   };
 
   const BATCH_SIZE = 18;
@@ -44,6 +45,13 @@
     fileMeta: $('fileMeta'),
     targetLang: $('targetLang'),
     btnSettings: $('btnSettings'),
+    btnGlossary: $('btnGlossary'),
+    glossaryModal: $('glossaryModal'),
+    glossarySource: $('glossarySource'),
+    glossaryTarget: $('glossaryTarget'),
+    glossaryAdd: $('glossaryAdd'),
+    glossaryClose: $('glossaryClose'),
+    glossaryList: $('glossaryList'),
     prevPage: $('prevPage'),
     nextPage: $('nextPage'),
     pageInput: $('pageInput'),
@@ -167,19 +175,170 @@
     }
   }
 
+  function saveCustomGlossary(list) {
+    state.settings.customGlossary = Array.isArray(list) ? list : [];
+    if (hasChrome && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ customGlossary: state.settings.customGlossary });
+    }
+  }
+
+  function redrawCurrentPage() {
+    const data = state.pageData.get(state.currentPage);
+    if (!data) return;
+    drawOverlay(data, state.translated.get(state.currentPage), data.renderScale);
+  }
+
+  function renderGlossaryList() {
+    if (!el.glossaryList) return;
+    const list = getCustomGlossary();
+    el.glossaryList.replaceChildren();
+    if (!list.length) {
+      const empty = document.createElement('p');
+      empty.className = 'glossary-empty';
+      empty.textContent = '还没有自定义修正。';
+      el.glossaryList.appendChild(empty);
+      return;
+    }
+    list.forEach((item, index) => {
+      const row = document.createElement('div');
+      row.className = 'glossary-item';
+      const source = document.createElement('span');
+      source.className = 'glossary-source';
+      source.textContent = cleanText(item && item.source);
+      const arrow = document.createElement('span');
+      arrow.className = 'glossary-arrow';
+      arrow.textContent = '→';
+      const target = document.createElement('span');
+      target.className = 'glossary-target';
+      target.textContent = cleanText(item && item.target);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'glossary-remove';
+      remove.textContent = '删除';
+      remove.title = '删除这条修正';
+      remove.addEventListener('click', () => {
+        const next = getCustomGlossary().filter((_, i) => i !== index);
+        saveCustomGlossary(next);
+        renderGlossaryList();
+        redrawCurrentPage();
+        toast('已删除修正，当前页已重绘');
+      });
+      row.append(source, arrow, target, remove);
+      el.glossaryList.appendChild(row);
+    });
+  }
+
+  function openGlossaryModal(preset) {
+    if (!el.glossaryModal) return;
+    renderGlossaryList();
+    el.glossaryModal.hidden = false;
+    const hasPreset = preset && preset.source;
+    if (el.glossarySource) {
+      el.glossarySource.value = hasPreset ? cleanText(preset.source) : '';
+      el.glossarySource.focus();
+    }
+    if (el.glossaryTarget) {
+      el.glossaryTarget.value = hasPreset ? cleanText(preset.target) : '';
+    }
+  }
+
+  function openGlossaryForBlock(block) {
+    if (!block) return;
+    const transMap = state.translated.get(state.currentPage);
+    const current = transMap && transMap.get(block.id);
+    if (!current) {
+      toast('这一段还没有译文，翻译完成后再点击修正');
+      return;
+    }
+    openGlossaryModal({ source: block.text, target: current });
+    toast('已带入原文和当前译文，可直接修改');
+  }
+
+  function hitTestTranslatedBlock(data, clientX, clientY) {
+    if (!data || !data.renderScale || !el.rightOverlay) return null;
+    const rect = el.rightOverlay.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const scaleX = el.rightOverlay.width / rect.width;
+    const scaleY = el.rightOverlay.height / rect.height;
+    const px = (clientX - rect.left) * scaleX / data.renderScale;
+    const py = (clientY - rect.top) * scaleY / data.renderScale;
+    const map = state.translated.get(data.pageNo);
+    let best = null;
+    for (const block of data.blocks) {
+      if (!block || block.skip) continue;
+      const tr = map && map.get(block.id);
+      if (!tr) continue;
+      let left = block.left;
+      let right = block.left + block.width;
+      if (block.tableCell && Number.isFinite(block.tableCellCenter) &&
+          Number.isFinite(block.tableCellWidth) && block.tableCellWidth > 0) {
+        left = block.tableCellCenter - block.tableCellWidth / 2;
+        right = block.tableCellCenter + block.tableCellWidth / 2;
+      }
+      const top = block.top;
+      const bottom = block.top + Math.max(block.height, block.font * 1.15);
+      if (px >= left && px <= right && py >= top && py <= bottom) {
+        const area = Math.max(1, (right - left) * (bottom - top));
+        if (!best || area < best.area) best = { block, area };
+      }
+    }
+    return best && best.block;
+  }
+
+  function addGlossaryEntry() {
+    const source = cleanText(el.glossarySource && el.glossarySource.value);
+    const target = cleanText(el.glossaryTarget && el.glossaryTarget.value);
+    if (!source) {
+      toast('请填写要修正的原文，例如 0h');
+      if (el.glossarySource) el.glossarySource.focus();
+      return;
+    }
+    if (!target) {
+      toast('请填写修正后的译文');
+      if (el.glossaryTarget) el.glossaryTarget.focus();
+      return;
+    }
+    const list = getCustomGlossary().slice();
+    const index = list.findIndex((x) => cleanText(x && x.source).toLowerCase() === source.toLowerCase());
+    const entry = { source, target };
+    if (index >= 0) list[index] = entry;
+    else list.push(entry);
+    saveCustomGlossary(list);
+    renderGlossaryList();
+    redrawCurrentPage();
+    el.glossarySource.value = '';
+    el.glossaryTarget.value = '';
+    el.glossarySource.focus();
+    toast(index >= 0 ? '已更新修正，当前页已重绘' : '已添加修正，当前页已重绘');
+  }
+
   /* ------------------------------------------------------------------ *
    * 翻译接口：复用扩展 background 的 translate 协议
    * ------------------------------------------------------------------ */
 
   // 纯技术标识在短标签里很容易被机翻误译（BOR 硼酸、PUC 公用事业委员会、port 港口…）：
   // 先把词形像寄存器/信号名的 token 换成占位符，翻完再原样还原。
+  // TI 文档里的 0h / 1FFh 是十六进制，不是“0 小时”，必须连同 h 一起保护。
   function protectTechnicalTerms(text) {
     const tokens = [];
     let protectedText = String(text || '');
-    const techRe = /\b(?:[A-Z][A-Z0-9_]{1,}|[A-Za-z]+[A-Z][A-Za-z0-9_]*|[A-Z][A-Z0-9_]{1,}[a-z])\b/g;
+    const techRe = /\b(?:0x[0-9A-Fa-f]+|0[0-9A-Fa-f]*[hH]|[A-Z][A-Z0-9_]{1,}|[A-Za-z]+[A-Z][A-Za-z0-9_]*|[A-Z][A-Z0-9_]{1,}[a-z])\b/g;
 
     protectedText = protectedText.replace(techRe, (m) => {
       // 单字母 A / I 是普通英文，不保护
+      if (m.length < 2) return m;
+      // 0h 是十六进制字面量，单独保留；其余按原逻辑保护技术 token
+      if (/^0[0-9A-F]*h$/i.test(m)) {
+        const token = `ZQXK${tokens.length}ZQXK`;
+        tokens.push(m);
+        return token;
+      }
+      // 纯数字开头的 0x 十六进制也原样保留
+      if (/^0x[0-9A-F]+$/i.test(m)) {
+        const token = `ZQXK${tokens.length}ZQXK`;
+        tokens.push(m);
+        return token;
+      }
       if (m.length < 2) return m;
       const token = `ZQXK${tokens.length}ZQXK`;
       tokens.push(m);
@@ -220,9 +379,30 @@
     'wakeup logic': '唤醒逻辑'
   };
 
+  function getCustomGlossary() {
+    const list = state.settings && state.settings.customGlossary;
+    return Array.isArray(list) ? list : [];
+  }
+
+  function findCustomTranslation(source) {
+    const src = cleanText(source);
+    if (!src) return null;
+    const item = getCustomGlossary().find((x) => {
+      const key = cleanText(x && x.source);
+      return key && (key === src || (key.length > 1 && key.toLowerCase() === src.toLowerCase()));
+    });
+    const target = item && cleanText(item.target);
+    return target || null;
+  }
+
   function fixTranslation(source, translation) {
     const src = cleanText(source);
     const tr = String(translation || '').trim();
+    if (!src) return tr;
+    // 用户自己的修正优先于内置术语；这样像 0h 这种被机翻成“0小时”的词
+    // 可以在界面里直接改成 0h / 0x0，而不用等下一次版本更新。
+    const custom = findCustomTranslation(src);
+    if (custom) return custom;
     if (state.settings.targetLang !== 'zh-CN') return tr;
     if (MANUAL_LABEL_TRANSLATIONS[src]) return MANUAL_LABEL_TRANSLATIONS[src];
 
@@ -480,10 +660,60 @@
     return text.replace(/\s+/g, ' ').trim();
   }
 
+  // PDF 里表格单元格经常是“同一基线、多个短文字块、块间有明显空隙”。
+  // 如果先把它们合并成一行，后面就无法按列对齐；这里先在原始 item 上
+  // 标记表格行，让 groupLines 保留单元格之间的列间隙。
+  function markTableItems(items) {
+    const rows = [];
+    for (const item of items) {
+      if (!item.str || !item.str.trim()) continue;
+      let row = null;
+      for (const r of rows) {
+        if (Math.abs(r.y - item.y) <= Math.max(2.2, item.font * 0.45)) {
+          row = r;
+          break;
+        }
+      }
+      if (!row) {
+        row = { y: item.y, items: [] };
+        rows.push(row);
+      }
+      row.items.push(item);
+    }
+
+    const headerPairs = new Set([
+      'bit|description',
+      'bit|bit description',
+      'bit|bit name',
+      'register|description',
+      'parameter|description',
+      'symbol|description'
+    ]);
+
+    for (const row of rows) {
+      const sorted = row.items.slice().sort((a, b) => a.x - b.x);
+      if (sorted.length >= 3) {
+        const gaps = [];
+        for (let i = 1; i < sorted.length; i++) gaps.push(sorted[i].x - sorted[i - 1].right);
+        const threshold = Math.max(5.5, Math.min(...sorted.map((x) => x.font)) * 0.85);
+        const bigGaps = gaps.filter((g) => g >= threshold).length;
+        const avgLen = sorted.reduce((n, x) => n + String(x.str).trim().length, 0) / sorted.length;
+        if (avgLen <= 70 && bigGaps >= Math.min(2, sorted.length - 1)) {
+          sorted.forEach((x) => { x.tableItem = true; });
+        }
+      } else if (sorted.length === 2) {
+        const gap = sorted[1].x - sorted[0].right;
+        if (gap < 24) continue;
+        const pair = `${cleanText(sorted[0].str).toLowerCase()}|${cleanText(sorted[1].str).toLowerCase()}`;
+        if (headerPairs.has(pair)) sorted.forEach((x) => { x.tableItem = true; });
+      }
+    }
+  }
+
   // 表格里的多列文字如果按普通段落合并，表头会和单元格正文粘在一起，
   // 译文就会从表头位置开始向下挤，造成整张表错位。这里先找出“同一行、
   // 至少三列、列间有明显空隙”的表头/数据行，再把同一列中靠近这些行的
-  // 文字标记为单元格行，后面逐行翻译、逐行覆盖。
+  // 文字标记为单元格行，后面逐行翻译、逐行按列中心覆盖。
   function markTableLines(lines) {
     const groups = [];
     for (const line of lines) {
@@ -511,13 +741,37 @@
       'symbol|description'
     ]);
 
+    // 一行的列中心：取每个文字块的中心。表头数字/短标签通常正好在单元格
+    // 中心；表头下方标签较短，用表头这一行的中心作为整列锚点。
+    function buildCols(sorted) {
+      const centers = sorted.map((l) => l.left + l.width / 2);
+      return centers.map((center, idx) => {
+        const prev = idx > 0 ? centers[idx - 1] : center - (centers[1] - center);
+        const next = idx < centers.length - 1 ? centers[idx + 1] : center + (center - centers[idx - 1]);
+        return {
+          col: idx,
+          x: sorted[idx].left,
+          center,
+          width: Math.max(10, (next - prev) / 2)
+        };
+      });
+    }
+
+    function markRow(sorted) {
+      sorted.forEach((l, idx) => {
+        l.tableRow = true;
+        l.tableCell = true;
+        l.tableCol = idx;
+      });
+    }
+
     for (const g of groups) {
       const sorted = g.lines.slice().sort((a, b) => a.left - b.left);
       if (sorted.length >= 3) {
         let separated = true;
         for (let i = 1; i < sorted.length; i++) {
           const gap = sorted[i].left - sorted[i - 1].right;
-          if (gap < Math.max(18, Math.max(sorted[i].font, sorted[i - 1].font) * 2)) {
+          if (gap < Math.max(6.5, Math.min(sorted[i].font, sorted[i - 1].font) * 0.85)) {
             separated = false;
             break;
           }
@@ -525,14 +779,12 @@
         if (!separated) continue;
         const avgLen = g.lines.reduce((n, l) => n + l.text.length, 0) / g.lines.length;
         if (avgLen > 70) continue;
-        sorted.forEach((l, idx) => {
-          l.tableRow = true;
-          l.tableCell = true;
-          l.tableCol = idx;
-        });
+        markRow(sorted);
         tableGroups.push({
           baseline: g.baseline,
-          cols: sorted.map((l, idx) => ({ x: l.left, col: idx }))
+          lines: sorted,
+          cols: buildCols(sorted),
+          avgLen
         });
         continue;
       }
@@ -544,16 +796,37 @@
         if (gap < Math.max(24, Math.max(sorted[0].font, sorted[1].font) * 2.2)) continue;
         const pair = `${cleanText(sorted[0].text).toLowerCase()}|${cleanText(sorted[1].text).toLowerCase()}`;
         if (!headerPairs.has(pair)) continue;
-        sorted.forEach((l, idx) => {
-          l.tableRow = true;
-          l.tableCell = true;
-          l.tableCol = idx;
-        });
+        markRow(sorted);
         tableGroups.push({
           baseline: g.baseline,
-          cols: sorted.map((l, idx) => ({ x: l.left, col: idx }))
+          lines: sorted,
+          cols: buildCols(sorted),
+          avgLen: g.lines.reduce((n, l) => n + l.text.length, 0) / g.lines.length
         });
       }
+    }
+
+    // 数据行通常比表头长，优先沿用上方最近一行“更短”的同列数表头作为
+    // 列锚点。这样 TECXFLTLVS6 会居中在 14 下面，而不是按文字左边缘绘制。
+    for (let i = 0; i < tableGroups.length; i++) {
+      const group = tableGroups[i];
+      let anchor = null;
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = tableGroups[j];
+        if (group.baseline - prev.baseline > 280) break;
+        if (prev.cols.length !== group.cols.length) continue;
+        if (prev.avgLen + 0.5 < group.avgLen) {
+          anchor = prev;
+          break;
+        }
+      }
+      if (anchor) group.cols = anchor.cols;
+      group.lines.forEach((l) => {
+        const c = group.cols[l.tableCol];
+        if (!c) return;
+        l.tableCellCenter = c.center;
+        l.tableCellWidth = c.width;
+      });
     }
 
     // 单元格正文（含表头下方跨多行的说明）通常没有“同一行的相邻列”，
@@ -566,12 +839,15 @@
         if (!match) continue;
         line.tableCell = true;
         line.tableCol = match.col;
+        line.tableCellCenter = match.center;
+        line.tableCellWidth = match.width;
         break;
       }
     }
   }
 
   function groupLines(items) {
+    markTableItems(items);
     const sorted = items.slice().sort((a, b) => (a.top - b.top) || (a.x - b.x));
     const lines = [];
 
@@ -585,7 +861,12 @@
         const minGap = Math.max(9, refH * 2.8);
 
         if (dy <= Math.max(2.2, refH * 0.45)) {
-          // 同一行：太远的两个标签不能被拼成一行（例如图里的 Delay / BOR）
+          // 同一行：太远的两个标签不能被拼成一行（例如图里的 Delay / BOR）。
+          // 但表格单元格必须保留列间隙，不能为了“整行”把单元格并成一段。
+          if (item.tableItem && cand.tableItem &&
+              item.x - cand.right > Math.max(6, refH * 0.95)) {
+            continue;
+          }
           if (item.x - cand.right <= minGap && item.right >= cand.left - minGap) {
             line = cand;
             break;
@@ -613,12 +894,14 @@
           bottom: item.bottom,
           baseline: item.y,
           font: item.font,
-          height: item.h
+          height: item.h,
+          tableItem: !!item.tableItem
         };
         lines.push(line);
       }
 
       line.items.push(item);
+      line.tableItem = !!line.tableItem || !!item.tableItem;
       line.left = Math.min(line.left, item.x);
       line.right = Math.max(line.right, item.right);
       line.top = Math.min(line.top, item.top);
@@ -758,6 +1041,8 @@
       tableCell: !!line.tableCell,
       tableRow: !!line.tableRow,
       tableCol: line.tableCol,
+      tableCellCenter: line.tableCellCenter,
+      tableCellWidth: line.tableCellWidth,
       kind: 'body',
       text: line.text,
       complete: isCompleteSentence(line.text)
@@ -1102,7 +1387,7 @@
       ctx.restore();
 
       // 2) 在原来的段落框里写中文，必要时缩小字号，使其贴近原版位置
-      drawBlockTranslation(ctx, block, String(tr), s);
+      drawBlockTranslation(ctx, block, fixTranslation(block.text, tr), s);
     }
   }
 
@@ -1149,12 +1434,18 @@
   function drawBlockTranslation(ctx, block, text, s) {
     const x = block.left * s;
     const top = Math.max(0, block.top * s);
-    const maxWidth = Math.max(18, block.width * s);
+    const tableLine = !!block.tableCell;
+    const cellCenter = Number(block.tableCellCenter);
+    const cellWidth = Number(block.tableCellWidth);
+    const hasCellBox = tableLine && Number.isFinite(cellCenter) && Number.isFinite(cellWidth) && cellWidth > 0;
+    // 表格译文的可用宽度是“列宽”，不是原文字块宽度；否则长寄存器名
+    // 会从列边缘开始向左溢出，看起来像落到了左边那一列。
+    let maxWidth = Math.max(18, block.width * s);
+    if (hasCellBox) maxWidth = Math.max(18, cellWidth * s * 0.94);
     const sourceSize = Math.max(5.5, block.font) * s;
     const baseSize = Math.max(8, sourceSize * (block.kind === 'label' ? 0.92 : 0.96));
     const minSize = Math.max(7, baseSize * 0.54);
     const maxHeight = Math.max(baseSize * 1.32, block.height * s + baseSize * 0.72);
-    const tableLine = !!block.tableCell;
     const weight = block.kind === 'heading' ? '700' : block.kind === 'label' ? '500' : '400';
 
     let fontSize = baseSize;
@@ -1179,10 +1470,11 @@
     const lineHeight = fontSize * 1.28;
     const maxLines = tableLine ? 1 : Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
     const color = block.kind === 'heading' || block.kind === 'label' ? '#0b57d0' : '#173d66';
+    const drawX = hasCellBox ? cellCenter * s : x;
 
     ctx.save();
     ctx.textBaseline = 'top';
-    ctx.textAlign = 'left';
+    ctx.textAlign = tableLine ? 'center' : 'left';
     ctx.lineJoin = 'round';
     ctx.lineWidth = Math.max(2, fontSize * 0.2);
     ctx.strokeStyle = 'rgba(255,255,255,0.94)';
@@ -1195,11 +1487,11 @@
       if (!line) continue;
       // 白色描边保证中文压到图线/底色上时仍然可读，同时不铺满大白块
       if (tableLine) {
-        ctx.strokeText(line, x, y, maxWidth);
-        ctx.fillText(line, x, y, maxWidth);
+        ctx.strokeText(line, drawX, y, maxWidth);
+        ctx.fillText(line, drawX, y, maxWidth);
       } else {
-        ctx.strokeText(line, x, y);
-        ctx.fillText(line, x, y);
+        ctx.strokeText(line, drawX, y);
+        ctx.fillText(line, drawX, y);
       }
     }
     ctx.restore();
@@ -1251,7 +1543,9 @@
 
         chunk.forEach((b, j) => {
           const tr = res.translations && res.translations[j];
-          if (tr && String(tr).trim()) map.set(b.id, fixTranslation(b.text, tr));
+          // 保存机翻原文，绘制时再用 fixTranslation 叠加内置术语和用户修正；
+          // 这样用户改术语后只需重绘当前页，不必重新请求翻译接口。
+          if (tr && String(tr).trim()) map.set(b.id, String(tr).trim());
         });
         done += chunk.length;
 
@@ -1407,8 +1701,44 @@
       else toast('设置页只能在扩展环境中打开');
     });
 
+    if (el.btnGlossary) {
+      el.btnGlossary.addEventListener('click', openGlossaryModal);
+    }
+    if (el.rightOverlay) {
+      el.rightOverlay.addEventListener('click', (e) => {
+        const data = state.pageData.get(state.currentPage);
+        const block = hitTestTranslatedBlock(data, e.clientX, e.clientY);
+        if (block) openGlossaryForBlock(block);
+      });
+    }
+    if (el.glossaryClose) {
+      el.glossaryClose.addEventListener('click', () => { el.glossaryModal.hidden = true; });
+    }
+    if (el.glossaryAdd) {
+      el.glossaryAdd.addEventListener('click', addGlossaryEntry);
+    }
+    if (el.glossaryModal) {
+      el.glossaryModal.addEventListener('click', (e) => {
+        if (e.target === el.glossaryModal) el.glossaryModal.hidden = true;
+      });
+    }
+    if (el.glossaryTarget) {
+      el.glossaryTarget.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addGlossaryEntry(); }
+      });
+    }
+    if (el.glossarySource) {
+      el.glossarySource.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); el.glossaryTarget && el.glossaryTarget.focus(); }
+      });
+    }
+
     document.addEventListener('keydown', (e) => {
       const target = e.target;
+      if (e.key === 'Escape' && el.glossaryModal && !el.glossaryModal.hidden) {
+        el.glossaryModal.hidden = true;
+        return;
+      }
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
       if (e.key === 'ArrowRight' || e.key === 'PageDown') {
         e.preventDefault();

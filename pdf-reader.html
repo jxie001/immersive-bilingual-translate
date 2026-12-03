@@ -52,6 +52,7 @@
         </select>
       </label>
 
+      <button id="btnGlossary" class="link-btn" type="button" title="修正机器翻译的术语，例如把 0小时 改成 0h">术语修正</button>
       <button id="btnSettings" class="link-btn" type="button" title="打开翻译引擎设置">设置</button>
     </div>
   </header>
@@ -109,6 +110,23 @@
   </footer>
 
   <div id="toast" class="toast" hidden></div>
+
+  <div id="glossaryModal" class="glossary-modal" hidden>
+    <div class="glossary-card" role="dialog" aria-modal="true" aria-labelledby="glossaryTitle">
+      <div class="glossary-head">
+        <h2 id="glossaryTitle">术语修正</h2>
+        <button id="glossaryClose" class="glossary-close" type="button" aria-label="关闭">×</button>
+      </div>
+      <p class="glossary-help">把机器翻错的词或短句改成本领域的正确写法。比如 TI 寄存器表里的 <code>0h</code> 被译成“0小时”，可新增一条「<code>0h</code> → <code>0h</code>」或「<code>0h</code> → <code>0x0</code>」。也可以直接点击右侧有误的译文，自动带入原文和当前译文。修改后当前页立即重绘，不需要重新翻译。</p>
+      <div class="glossary-form">
+        <label>原文<input id="glossarySource" type="text" placeholder="例如 0h" autocomplete="off" /></label>
+        <label>改为<input id="glossaryTarget" type="text" placeholder="例如 0h 或 0x0" autocomplete="off" /></label>
+        <button id="glossaryAdd" class="btn primary" type="button">保存</button>
+      </div>
+      <div id="glossaryList" class="glossary-list" aria-live="polite"></div>
+      <p class="glossary-note">修正只保存在当前浏览器；建议只修正短词、寄存器值和固定表头，整句风格仍交给翻译引擎。</p>
+    </div>
+  </div>
 
   <script src="pdfjs/pdf.min.js"></script>
   <script src="pdf-reader.js"></script>
