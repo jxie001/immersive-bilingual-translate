@@ -203,6 +203,34 @@ button { cursor: pointer; }
 }
 .link-btn:hover { color: var(--blue); text-decoration: underline; }
 
+.font-scale {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #fff;
+  overflow: hidden;
+}
+.font-scale-btn {
+  width: 30px;
+  height: 30px;
+  border: 0;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 700;
+}
+.font-scale-btn:hover { color: var(--blue); background: var(--blue-soft); }
+.font-scale-label {
+  min-width: 40px;
+  padding: 0 2px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
 .reader {
   flex: 1 1 auto;
   display: flex;

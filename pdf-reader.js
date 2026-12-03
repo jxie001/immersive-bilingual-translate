@@ -19,7 +19,8 @@
     llmBaseUrl: 'https://api.deepseek.com',
     llmModel: 'deepseek-flash',
     llmApiKey: '',
-    customGlossary: []
+    customGlossary: [],
+    fontScale: 1
   };
 
   const BATCH_SIZE = 18;
@@ -46,6 +47,9 @@
     targetLang: $('targetLang'),
     btnSettings: $('btnSettings'),
     btnGlossary: $('btnGlossary'),
+    btnFontMinus: $('btnFontMinus'),
+    btnFontPlus: $('btnFontPlus'),
+    fontScaleLabel: $('fontScaleLabel'),
     glossaryModal: $('glossaryModal'),
     glossarySource: $('glossarySource'),
     glossaryTarget: $('glossaryTarget'),
@@ -158,6 +162,7 @@
   function loadSettings() {
     if (!hasChrome || !chrome.storage || !chrome.storage.local) {
       el.targetLang.value = 'zh-CN';
+      applyFontScale();
       return;
     }
     chrome.storage.local.get(DEFAULTS, (s) => {
@@ -165,6 +170,7 @@
       if (el.targetLang.querySelector(`option[value="${state.settings.targetLang}"]`)) {
         el.targetLang.value = state.settings.targetLang;
       }
+      applyFontScale();
     });
   }
 
@@ -180,6 +186,31 @@
     if (hasChrome && chrome.storage && chrome.storage.local) {
       chrome.storage.local.set({ customGlossary: state.settings.customGlossary });
     }
+  }
+
+  function currentFontScale() {
+    return clamp(Number(state.settings.fontScale) || 1, 1, 2);
+  }
+
+  function updateFontScaleUI() {
+    if (el.fontScaleLabel) el.fontScaleLabel.textContent = `${Math.round(currentFontScale() * 100)}%`;
+  }
+
+  function applyFontScale() {
+    const scale = currentFontScale();
+    if (el.rightStack) {
+      el.rightStack.style.width = `${Math.round(scale * 100)}%`;
+      el.rightStack.style.alignSelf = 'flex-end';
+    }
+    updateFontScaleUI();
+  }
+
+  function changeFontScale(delta) {
+    state.settings.fontScale = Math.round(clamp(currentFontScale() + delta, 1, 2) * 10) / 10;
+    if (hasChrome && chrome.storage && chrome.storage.local) {
+      chrome.storage.local.set({ fontScale: state.settings.fontScale });
+    }
+    applyFontScale();
   }
 
   function redrawCurrentPage() {
@@ -270,7 +301,10 @@
       if (!tr) continue;
       let left = block.left;
       let right = block.left + block.width;
-      if (block.tableCell && Number.isFinite(block.tableCellCenter) &&
+      if (block.tableCell && Number.isFinite(block.tableCellLeft) && Number.isFinite(block.tableCellRight)) {
+        left = block.tableCellLeft;
+        right = block.tableCellRight;
+      } else if (block.tableCell && Number.isFinite(block.tableCellCenter) &&
           Number.isFinite(block.tableCellWidth) && block.tableCellWidth > 0) {
         left = block.tableCellCenter - block.tableCellWidth / 2;
         right = block.tableCellCenter + block.tableCellWidth / 2;
@@ -714,7 +748,7 @@
   // 译文就会从表头位置开始向下挤，造成整张表错位。这里先找出“同一行、
   // 至少三列、列间有明显空隙”的表头/数据行，再把同一列中靠近这些行的
   // 文字标记为单元格行，后面逐行翻译、逐行按列中心覆盖。
-  function markTableLines(lines) {
+  function markTableLines(lines, pageWidth) {
     const groups = [];
     for (const line of lines) {
       let group = null;
@@ -743,16 +777,19 @@
 
     // 一行的列中心：取每个文字块的中心。表头数字/短标签通常正好在单元格
     // 中心；表头下方标签较短，用表头这一行的中心作为整列锚点。
-    function buildCols(sorted) {
-      const centers = sorted.map((l) => l.left + l.width / 2);
-      return centers.map((center, idx) => {
-        const prev = idx > 0 ? centers[idx - 1] : center - (centers[1] - center);
-        const next = idx < centers.length - 1 ? centers[idx + 1] : center + (center - centers[idx - 1]);
+    function buildCols(sorted, pageWidth) {
+      const pageRight = Math.max(0, Number(pageWidth) - 54);
+      return sorted.map((l, idx) => {
+        const x = l.left;
+        const gapNext = idx < sorted.length - 1 ? Math.max(8, sorted[idx + 1].left - x) : null;
+        const gapPrev = idx > 0 ? Math.max(8, x - sorted[idx - 1].left) : null;
         return {
           col: idx,
-          x: sorted[idx].left,
-          center,
-          width: Math.max(10, (next - prev) / 2)
+          x,
+          center: x + (gapNext || gapPrev || Math.max(24, l.width)) / 2,
+          gapNext,
+          gapPrev,
+          pageRight
         };
       });
     }
@@ -783,7 +820,7 @@
         tableGroups.push({
           baseline: g.baseline,
           lines: sorted,
-          cols: buildCols(sorted),
+          cols: buildCols(sorted, pageWidth),
           avgLen
         });
         continue;
@@ -800,53 +837,195 @@
         tableGroups.push({
           baseline: g.baseline,
           lines: sorted,
-          cols: buildCols(sorted),
+          cols: buildCols(sorted, pageWidth),
           avgLen: g.lines.reduce((n, l) => n + l.text.length, 0) / g.lines.length
         });
       }
     }
 
-    // 数据行通常比表头长，优先沿用上方最近一行“更短”的同列数表头作为
+    // 数据行通常比表头长，优先沿用同一张表里“平均文字最短”的同列数表头
+    // 作为列锚点。这样 TECXFLTLVS6 会居中在 14 下面，而不是按文字左边缘绘制。
+    let clusterId = -1;
+    let prevBaseline = -Infinity;
+    let clusterStart = true;
+    const headerWords = new Set([
+      'bit', 'bit name', 'bit description', 'field', 'type', 'reset',
+      'description', 'symbol', 'parameter', 'register', 'value', 'name',
+      'address', 'offset', 'bits', 'default',
+      '位', '位名称', '位描述', '字段', '类型', '重置', '描述', '寄存器',
+      '名称', '值', '地址', '偏移', '默认'
+    ]);
+    for (const group of tableGroups) {
+      if (group.baseline - prevBaseline > 120) {
+        clusterId++;
+        clusterStart = true;
+      }
+      group.clusterId = clusterId;
+      // cluster 的第一行不一定是表头：第 125 页的数据行与表头之间空白
+      // 超过 120pt，会被切成新 cluster；如果直接当表头，会把说明列
+      // 拆成 36pt 的假列。只有真正含 Bit/Field/Description 等表头词
+      // 的行才作为列锚点。
+      const isHeaderText = group.lines.some((l) =>
+        headerWords.has(cleanText(l.text).toLowerCase())
+      );
+      group.isHeader = clusterStart && isHeaderText;
+      clusterStart = false;
+      prevBaseline = group.baseline;
+    }
+
+    const applyCellBox = (line, c) => {
+      const pageRight = Math.max(0, Number(pageWidth) - 54);
+      const leftAligned = Math.abs(line.left - c.x) <= 3.5;
+      let left;
+      let right;
+      let align;
+      if (leftAligned) {
+        // 左对齐列：列首就是原文字的左边界，右边界取到下一列列首；
+        // 最后一列取页面右边距，避免只按表头文字宽度把说明列算得过窄。
+        align = 'left';
+        left = Math.min(c.x, line.left);
+        right = c.gapNext ? (c.x + c.gapNext) : Math.max(line.right + 8, pageRight);
+      } else {
+        // 数字/寄存器名等居中列：按原文字中心放在列宽中央。
+        align = 'center';
+        const width = c.gapNext || c.gapPrev || Math.max(24, line.width);
+        const center = line.left + line.width / 2;
+        left = center - width / 2;
+        right = left + width;
+      }
+      line.tableAlign = align;
+      line.tableCellLeft = Math.max(0, left);
+      line.tableCellRight = Math.min(Number(pageWidth) || pageRight + 54, right);
+      line.tableCellWidth = Math.max(8, line.tableCellRight - line.tableCellLeft);
+      line.tableCellCenter = (line.tableCellLeft + line.tableCellRight) / 2;
+    };
+
+    // 数据行通常比表头长，优先沿用上方“平均文字最短”的同列数表头作为
     // 列锚点。这样 TECXFLTLVS6 会居中在 14 下面，而不是按文字左边缘绘制。
     for (let i = 0; i < tableGroups.length; i++) {
       const group = tableGroups[i];
+      group.rowId = i;
       let anchor = null;
-      for (let j = i - 1; j >= 0; j--) {
-        const prev = tableGroups[j];
-        if (group.baseline - prev.baseline > 280) break;
-        if (prev.cols.length !== group.cols.length) continue;
-        if (prev.avgLen + 0.5 < group.avgLen) {
+      let bestLen = Infinity;
+      let bestCols = -1;
+      if (!group.isHeader) {
+        // 优先用“同一张表上方最近的一组表头”作为列锚点，不受行距造成的
+        // cluster 切分影响；否则像第 125 页这种行间空白较大的表，数据行
+        // 会被自身多出来的一小段文字撑成假列，说明列只剩几十 pt 宽。
+        for (let j = 0; j < i; j++) {
+          const prev = tableGroups[j];
+          if (!prev.isHeader) continue;
+          if (prev.baseline >= group.baseline) continue;
+          if (group.baseline - prev.baseline > 520) continue;
           anchor = prev;
-          break;
+          bestCols = prev.cols.length;
+          bestLen = prev.avgLen;
+        }
+      }
+      if (!anchor) {
+        for (let j = 0; j < i; j++) {
+          const prev = tableGroups[j];
+          if (prev.clusterId !== group.clusterId) continue;
+          if (group.baseline - prev.baseline > 520) continue;
+          if (prev.isHeader) {
+            anchor = prev;
+            bestCols = prev.cols.length;
+            bestLen = prev.avgLen;
+            break;
+          }
+          if (prev.cols.length > group.cols.length) continue;
+          if (prev.avgLen + 0.5 >= group.avgLen) continue;
+          if (prev.cols.length > bestCols ||
+              (prev.cols.length === bestCols && prev.avgLen < bestLen)) {
+            bestCols = prev.cols.length;
+            bestLen = prev.avgLen;
+            anchor = prev;
+          }
         }
       }
       if (anchor) group.cols = anchor.cols;
       group.lines.forEach((l) => {
-        const c = group.cols[l.tableCol];
+        const originalCol = l.tableCol;
+        l.tableRowId = group.rowId;
+        l.tableHeader = !!group.isHeader;
+        const colIndex = Math.min(originalCol, group.cols.length - 1);
+        l.tableCol = colIndex;
+        const c = group.cols[colIndex];
         if (!c) return;
-        l.tableCellCenter = c.center;
-        l.tableCellWidth = c.width;
+        if (originalCol > colIndex) {
+          // 同一说明格被 PDF 拆成多段时，多出来的列仍属于最后一列；
+          // 保留原始缩进并按整格宽度绘制，避免被“下一列”挤成细条。
+          l.tableAlign = 'left';
+          l.tableCellLeft = l.left;
+          l.tableCellRight = Math.max(l.right + 8, c.pageRight);
+          l.tableCellWidth = Math.max(8, l.tableCellRight - l.tableCellLeft);
+          l.tableCellCenter = (l.tableCellLeft + l.tableCellRight) / 2;
+        } else {
+          applyCellBox(l, c);
+        }
       });
     }
 
     // 单元格正文（含表头下方跨多行的说明）通常没有“同一行的相邻列”，
-    // 用最近表格行的列坐标补标记；距离限制避免把表格下方的正文误判成表格。
+    // 用该行上方最近的表格行列坐标补标记；距离限制避免把表格下方正文误判成表格。
     for (const line of lines) {
       if (line.tableCell) continue;
+      let chosen = null;
+      let match = null;
       for (const g of tableGroups) {
-        if (Math.abs(line.baseline - g.baseline) > 260) continue;
-        const match = g.cols.find((c) => Math.abs(c.x - line.left) <= 3.5);
-        if (!match) continue;
-        line.tableCell = true;
-        line.tableCol = match.col;
-        line.tableCellCenter = match.center;
-        line.tableCellWidth = match.width;
-        break;
+        if (g.baseline > line.baseline + 1) break;
+        if (line.baseline - g.baseline > 260) continue;
+        const m = g.cols.find((c) => Math.abs(c.x - line.left) <= 3.5);
+        if (m) {
+          chosen = g;
+          match = m;
+        }
       }
+      if (!chosen || !match) continue;
+      line.tableCell = true;
+      line.tableRowId = chosen.rowId;
+      line.tableHeader = !!chosen.isHeader && Math.abs(line.baseline - chosen.baseline) <= 6;
+      line.tableCol = match.col;
+      applyCellBox(line, match);
+    }
+
+    // 一个单元格内可能有多行说明，但不同行也可能挨得很近。这里按“同一列、
+    // 垂直间距很小、且中间没有新行首”的规则合并单元格；这样说明列能按整格
+    // 重新排版，又不会把上下两行的说明粘成一大块。
+    const colLast = new Map();
+    const rowAnchors = lines
+      .filter((l) => l.tableCell && l.tableCol === 0)
+      .map((l) => l.top)
+      .sort((a, b) => a - b);
+    let nextCellGroup = 0;
+    for (const line of lines) {
+      if (!line.tableCell) continue;
+      const prev = colLast.get(line.tableCol);
+      let groupId = nextCellGroup++;
+      if (prev && line.top - prev.last.top <= 14) {
+        const anchorBetween = rowAnchors.some((y) =>
+          y > prev.last.bottom - 0.5 && y <= line.top + 0.5
+        );
+        // 表头不能和正文说明粘在一起；同一列上两条“整行”文字
+        // 也一定属于不同表格行，不能合并。
+        const headerBreak = prev.last.tableHeader && !line.tableHeader;
+        const rowBreak = prev.last.tableRow && line.tableRow;
+        // 一个说明格可能很长；按最多 3 行一组重新排版，既保留可读字号，
+        // 又不会把整张长表压成一大段、溢出到相邻行。
+        if (!anchorBetween && !headerBreak && !rowBreak && prev.count < 3) {
+          groupId = prev.groupId;
+        }
+      }
+      line.tableCellGroup = groupId;
+      colLast.set(line.tableCol, {
+        groupId,
+        last: line,
+        count: prev && groupId === prev.groupId ? prev.count + 1 : 1
+      });
     }
   }
 
-  function groupLines(items) {
+  function groupLines(items, pageWidth) {
     markTableItems(items);
     const sorted = items.slice().sort((a, b) => (a.top - b.top) || (a.x - b.x));
     const lines = [];
@@ -924,7 +1103,7 @@
       })
       .filter((l) => l.text && l.width > 2)
       .sort((a, b) => (a.top - b.top) || (a.left - b.left));
-    markTableLines(result);
+    markTableLines(result, pageWidth);
     return result;
   }
 
@@ -1024,6 +1203,8 @@
 
   function buildBlocks(lines) {
     const blocks = [];
+    const tableBlocks = [];
+    const tableCellBlocks = new Map();
     let cur = null;
 
     const start = (line) => ({
@@ -1041,8 +1222,13 @@
       tableCell: !!line.tableCell,
       tableRow: !!line.tableRow,
       tableCol: line.tableCol,
+      tableRowId: line.tableRowId,
+      tableCellGroup: line.tableCellGroup,
       tableCellCenter: line.tableCellCenter,
       tableCellWidth: line.tableCellWidth,
+      tableCellLeft: line.tableCellLeft,
+      tableCellRight: line.tableCellRight,
+      tableAlign: line.tableAlign,
       kind: 'body',
       text: line.text,
       complete: isCompleteSentence(line.text)
@@ -1104,11 +1290,37 @@
         continue;
       }
 
-      // 表格单元格按“原行”拆块：译文落在原行位置，不把整格合成一段，
-      // 避免一个单元格的译文跨行、跨列或压到相邻行。
+      // 表格单元格按“同一单元格”合并成一个块：表头下方的多行说明
+      // 只有合成一段，才能按整格宽度和整格高度重新排版，而不是逐行把
+      // 中文缩到几个像素。不同列、不同行仍保持独立，避免跨列串行。
       if (line.tableCell) {
         if (cur) { blocks.push(cur); cur = null; }
-        blocks.push(start(line));
+        const key = line.tableCellGroup == null
+          ? `${line.tableRowId == null ? line.top : line.tableRowId}:${line.tableCol}`
+          : `g${line.tableCellGroup}:${line.tableCol}`;
+        let cell = tableCellBlocks.get(key);
+        if (!cell) {
+          cell = start(line);
+          cell.cellKey = key;
+          tableCellBlocks.set(key, cell);
+          tableBlocks.push(cell);
+        } else {
+          add(cell, line);
+          if (Number.isFinite(line.tableCellLeft)) {
+            cell.tableCellLeft = cell.tableCellLeft == null
+              ? line.tableCellLeft : Math.min(cell.tableCellLeft, line.tableCellLeft);
+          }
+          if (Number.isFinite(line.tableCellRight)) {
+            cell.tableCellRight = cell.tableCellRight == null
+              ? line.tableCellRight : Math.max(cell.tableCellRight, line.tableCellRight);
+          }
+          if (Number.isFinite(cell.tableCellLeft) && Number.isFinite(cell.tableCellRight)) {
+            cell.tableCellWidth = Math.max(8, cell.tableCellRight - cell.tableCellLeft);
+            cell.tableCellCenter = (cell.tableCellLeft + cell.tableCellRight) / 2;
+          }
+          // 同一格内第一行是左对齐说明时，后续续行仍按左对齐排版。
+          if (cell.tableAlign !== 'left') cell.tableAlign = line.tableAlign || cell.tableAlign;
+        }
         continue;
       }
 
@@ -1125,6 +1337,8 @@
       }
     }
     if (cur) blocks.push(cur);
+    blocks.push(...tableBlocks);
+    blocks.sort((a, b) => (a.top - b.top) || (a.left - b.left));
 
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i];
@@ -1237,7 +1451,7 @@
     const annotations = await page.getAnnotations({ intent: 'display' }).catch(() => []);
     const links = await collectPageLinks(annotations, viewport);
     const items = makeItems(textContent, viewport);
-    const lines = groupLines(items);
+    const lines = groupLines(items, viewport.width);
     const blocks = buildBlocks(lines);
 
     const data = {
@@ -1353,6 +1567,7 @@
 
     el.rightOverlay.width = el.rightCanvas.width;
     el.rightOverlay.height = el.rightCanvas.height;
+    applyFontScale();
 
     drawOverlay(data, state.translated.get(data.pageNo), scale);
   }
@@ -1435,29 +1650,32 @@
     const x = block.left * s;
     const top = Math.max(0, block.top * s);
     const tableLine = !!block.tableCell;
-    const cellCenter = Number(block.tableCellCenter);
+    const cellLeft = Number(block.tableCellLeft);
+    const cellRight = Number(block.tableCellRight);
     const cellWidth = Number(block.tableCellWidth);
-    const hasCellBox = tableLine && Number.isFinite(cellCenter) && Number.isFinite(cellWidth) && cellWidth > 0;
-    // 表格译文的可用宽度是“列宽”，不是原文字块宽度；否则长寄存器名
-    // 会从列边缘开始向左溢出，看起来像落到了左边那一列。
+    const hasCellBox = tableLine && Number.isFinite(cellLeft) && Number.isFinite(cellRight) && cellRight > cellLeft;
+    // 表格译文的可用宽度是“整格宽度”，不是原文字块宽度；否则说明列
+    // 会被表头文字宽度限制，中文只能缩到很小。
     let maxWidth = Math.max(18, block.width * s);
-    if (hasCellBox) maxWidth = Math.max(18, cellWidth * s * 0.94);
+    if (hasCellBox) maxWidth = Math.max(18, (cellRight - cellLeft) * s * 0.94);
+    else if (tableLine && Number.isFinite(cellWidth) && cellWidth > 0) maxWidth = Math.max(18, cellWidth * s * 0.94);
     const sourceSize = Math.max(5.5, block.font) * s;
-    const baseSize = Math.max(8, sourceSize * (block.kind === 'label' ? 0.92 : 0.96));
-    const minSize = Math.max(7, baseSize * 0.54);
+    const baseSize = Math.max(8, sourceSize * (block.kind === 'label' ? 0.92 : 1.0));
+    const minSize = Math.max(7, baseSize * (tableLine ? 0.72 : 0.54));
     const maxHeight = Math.max(baseSize * 1.32, block.height * s + baseSize * 0.72);
     const weight = block.kind === 'heading' ? '700' : block.kind === 'label' ? '500' : '400';
 
     let fontSize = baseSize;
     let lines = [];
     if (tableLine) {
-      // 表格行只占原行高度，不能像普通段落一样向下换行；
-      // 译文字号按单元格宽度收缩，必要时再做轻微横向压缩。
+      // 表格单元格允许在格内换行；最小字号保留原字号的约 72%，
+      // 不再为了塞进一行把中文压成几像素。
       for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
         ctx.font = `${weight} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
-        if (ctx.measureText(String(text || '')).width <= maxWidth) break;
+        lines = wrapText(ctx, text, maxWidth);
+        const total = lines.length * fontSize * 1.28;
+        if (total <= maxHeight * 1.08 || fontSize <= minSize + 0.01) break;
       }
-      lines = [String(text || '')];
     } else {
       for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
         ctx.font = `${weight} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
@@ -1468,19 +1686,31 @@
     }
 
     const lineHeight = fontSize * 1.28;
-    const maxLines = tableLine ? 1 : Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
+    const maxLines = tableLine
+      ? Math.max(1, Math.min(lines.length, Math.ceil(maxHeight * 1.08 / lineHeight)))
+      : Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
     const color = block.kind === 'heading' || block.kind === 'label' ? '#0b57d0' : '#173d66';
-    const drawX = hasCellBox ? cellCenter * s : x;
+    let drawX = x;
+    let textAlign = 'left';
+    if (tableLine) {
+      // 按原文单元格的对齐方式绘制：左对齐列从列首开始，居中列沿用
+      // 原文字块中心，右对齐列贴到单元格右边。
+      const align = block.tableAlign === 'right' ? 'right' : block.tableAlign === 'center' ? 'center' : 'left';
+      textAlign = align;
+      if (align === 'center') drawX = ((block.left + block.right) / 2) * s;
+      else if (align === 'right') drawX = (hasCellBox ? cellRight : block.right) * s;
+      else drawX = (hasCellBox ? cellLeft : block.left) * s;
+    }
 
     ctx.save();
     ctx.textBaseline = 'top';
-    ctx.textAlign = tableLine ? 'center' : 'left';
+    ctx.textAlign = textAlign;
     ctx.lineJoin = 'round';
     ctx.lineWidth = Math.max(2, fontSize * 0.2);
     ctx.strokeStyle = 'rgba(255,255,255,0.94)';
     ctx.fillStyle = color;
 
-    for (let i = 0; i < Math.min(lines.length, maxLines + 1); i++) {
+    for (let i = 0; i < Math.min(lines.length, tableLine ? maxLines : maxLines + 1); i++) {
       const y = top + i * lineHeight;
       if (y > el.rightCanvas.height) break;
       const line = lines[i];
@@ -1703,6 +1933,12 @@
 
     if (el.btnGlossary) {
       el.btnGlossary.addEventListener('click', openGlossaryModal);
+    }
+    if (el.btnFontMinus) {
+      el.btnFontMinus.addEventListener('click', () => changeFontScale(-0.2));
+    }
+    if (el.btnFontPlus) {
+      el.btnFontPlus.addEventListener('click', () => changeFontScale(0.2));
     }
     if (el.rightOverlay) {
       el.rightOverlay.addEventListener('click', (e) => {
