@@ -990,6 +990,11 @@
         }
       }
       if (!chosen || !match) continue;
+      // 如果一行从某列列首开始，却一直写到这一列的右边界之外，它通常是
+      // 表格下方的普通正文（例如第 190 页代码示例后的说明段），不是该列
+      // 单元格的续行。不能只凭“左边界相同”就把它压进第一列的窄格里。
+      const cellRight = match.gapNext ? match.x + match.gapNext : match.pageRight;
+      if (line.width > 0 && line.right > cellRight + 4) continue;
       line.tableCell = true;
       line.tableRowId = chosen.rowId;
       line.tableHeader = !!chosen.isHeader && Math.abs(line.baseline - chosen.baseline) <= 6;
