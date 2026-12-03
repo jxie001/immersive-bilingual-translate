@@ -16,8 +16,8 @@
     targetLang: 'zh-CN',
     autoTranslate: false,
     displayMode: 'bilingual',
-    llmBaseUrl: 'https://api.deepseek.com/v1',
-    llmModel: 'deepseek-chat',
+    llmBaseUrl: 'https://api.deepseek.com',
+    llmModel: 'deepseek-flash',
     llmApiKey: ''
   };
 
@@ -201,6 +201,14 @@
   const MANUAL_LABEL_TRANSLATIONS = {
     'BOR shadow': 'BOR 影子',
     'brownout circuit': '掉电电路',
+    'Bit': '位',
+    'Bit Name': '位名称',
+    'Bit Description': '位描述',
+    'Register': '寄存器',
+    'Parameter': '参数',
+    'Description': '描述',
+    'Relevant Registers for Watchdog': '看门狗相关寄存器',
+    'Relevant Registers for Voltage Measurement': '电压测量相关寄存器',
     'from port': '从端口',
     'from port wakeup logic': '从端口唤醒逻辑',
     'clr': '清除',
@@ -265,8 +273,8 @@
       const timer = setTimeout(() => {
         if (finished) return;
         finished = true;
-        resolve({ ok: false, error: '翻译接口超时（25 秒）' });
-      }, 25000);
+        resolve({ ok: false, error: '翻译接口超时（60 秒）' });
+      }, 60000);
 
       try {
         chrome.runtime.sendMessage(
@@ -472,6 +480,97 @@
     return text.replace(/\s+/g, ' ').trim();
   }
 
+  // 表格里的多列文字如果按普通段落合并，表头会和单元格正文粘在一起，
+  // 译文就会从表头位置开始向下挤，造成整张表错位。这里先找出“同一行、
+  // 至少三列、列间有明显空隙”的表头/数据行，再把同一列中靠近这些行的
+  // 文字标记为单元格行，后面逐行翻译、逐行覆盖。
+  function markTableLines(lines) {
+    const groups = [];
+    for (const line of lines) {
+      let group = null;
+      for (const g of groups) {
+        if (Math.abs(g.baseline - line.baseline) <= Math.max(2.2, line.font * 0.45)) {
+          group = g;
+          break;
+        }
+      }
+      if (!group) {
+        group = { baseline: line.baseline, lines: [] };
+        groups.push(group);
+      }
+      group.lines.push(line);
+    }
+
+    const tableGroups = [];
+    const headerPairs = new Set([
+      'bit|description',
+      'bit|bit description',
+      'bit|bit name',
+      'register|description',
+      'parameter|description',
+      'symbol|description'
+    ]);
+
+    for (const g of groups) {
+      const sorted = g.lines.slice().sort((a, b) => a.left - b.left);
+      if (sorted.length >= 3) {
+        let separated = true;
+        for (let i = 1; i < sorted.length; i++) {
+          const gap = sorted[i].left - sorted[i - 1].right;
+          if (gap < Math.max(18, Math.max(sorted[i].font, sorted[i - 1].font) * 2)) {
+            separated = false;
+            break;
+          }
+        }
+        if (!separated) continue;
+        const avgLen = g.lines.reduce((n, l) => n + l.text.length, 0) / g.lines.length;
+        if (avgLen > 70) continue;
+        sorted.forEach((l, idx) => {
+          l.tableRow = true;
+          l.tableCell = true;
+          l.tableCol = idx;
+        });
+        tableGroups.push({
+          baseline: g.baseline,
+          cols: sorted.map((l, idx) => ({ x: l.left, col: idx }))
+        });
+        continue;
+      }
+
+      // 两列表格（例如 Bit / Description）没有第三列，单靠“三列同行”
+      // 识别不到；用已知表头词组做补充识别，避免表头和第一行正文粘在一起。
+      if (sorted.length === 2) {
+        const gap = sorted[1].left - sorted[0].right;
+        if (gap < Math.max(24, Math.max(sorted[0].font, sorted[1].font) * 2.2)) continue;
+        const pair = `${cleanText(sorted[0].text).toLowerCase()}|${cleanText(sorted[1].text).toLowerCase()}`;
+        if (!headerPairs.has(pair)) continue;
+        sorted.forEach((l, idx) => {
+          l.tableRow = true;
+          l.tableCell = true;
+          l.tableCol = idx;
+        });
+        tableGroups.push({
+          baseline: g.baseline,
+          cols: sorted.map((l, idx) => ({ x: l.left, col: idx }))
+        });
+      }
+    }
+
+    // 单元格正文（含表头下方跨多行的说明）通常没有“同一行的相邻列”，
+    // 用最近表格行的列坐标补标记；距离限制避免把表格下方的正文误判成表格。
+    for (const line of lines) {
+      if (line.tableCell) continue;
+      for (const g of tableGroups) {
+        if (Math.abs(line.baseline - g.baseline) > 260) continue;
+        const match = g.cols.find((c) => Math.abs(c.x - line.left) <= 3.5);
+        if (!match) continue;
+        line.tableCell = true;
+        line.tableCol = match.col;
+        break;
+      }
+    }
+  }
+
   function groupLines(items) {
     const sorted = items.slice().sort((a, b) => (a.top - b.top) || (a.x - b.x));
     const lines = [];
@@ -494,8 +593,10 @@
           continue;
         }
 
-        // 上标/下标：字更小、横向落在主行内、纵向距离不超过约两个字号
-        if (item.h < cand.font * 0.82 && dy <= cand.font * 1.9 &&
+        // 上标/下标：字更小、横向落在主行内、纵向距离不超过约两个字号。
+        // 长正文不能因为字号小就被当成上标，否则标题会和下一段正文粘在一起。
+        if (item.h < cand.font * 0.82 && dy <= cand.font * 1.25 &&
+            item.str.trim().length <= 8 && item.width <= cand.font * 3 &&
             item.x >= cand.left - 2 && item.x <= cand.right + 2) {
           line = cand;
           break;
@@ -527,7 +628,7 @@
       line.text = joinLineItems(line.items);
     }
 
-    return lines
+    const result = lines
       .map((l) => {
         l.text = cleanText(joinLineItems(l.items));
         l.width = Math.max(0, l.right - l.left);
@@ -540,6 +641,8 @@
       })
       .filter((l) => l.text && l.width > 2)
       .sort((a, b) => (a.top - b.top) || (a.left - b.left));
+    markTableLines(result);
+    return result;
   }
 
   function isBoilerplate(text, top) {
@@ -652,6 +755,9 @@
       caption: !!line.caption,
       labelish: !!line.labelish,
       boilerplate: !!line.boilerplate,
+      tableCell: !!line.tableCell,
+      tableRow: !!line.tableRow,
+      tableCol: line.tableCol,
       kind: 'body',
       text: line.text,
       complete: isCompleteSentence(line.text)
@@ -713,6 +819,14 @@
         continue;
       }
 
+      // 表格单元格按“原行”拆块：译文落在原行位置，不把整格合成一段，
+      // 避免一个单元格的译文跨行、跨列或压到相邻行。
+      if (line.tableCell) {
+        if (cur) { blocks.push(cur); cur = null; }
+        blocks.push(start(line));
+        continue;
+      }
+
       if (!cur) {
         cur = start(line);
         continue;
@@ -730,9 +844,16 @@
     for (let i = 0; i < blocks.length; i++) {
       const b = blocks[i];
       b.text = joinBlockText(b.lines);
+      const tableHeaderText = /^(?:Bit(?:\s+Name|\s+Description)?|Addr:\s*0x[0-9A-F]+|CR_[A-Z0-9_]+)\b/i;
+      const tableHeader = !!b.tableCell && (
+        (b.tableRow && Number(b.tableCol) < 2) ||
+        tableHeaderText.test(b.text)
+      );
       b.kind = b.boilerplate ? 'boilerplate'
         : b.heading ? 'heading'
         : b.caption ? 'caption'
+        : tableHeader ? 'label'
+        : b.tableCell ? 'body'
         : (b.lines.length === 1 && b.lines[0].labelish) ? 'label'
         : (b.lines.length === 1 && b.text.length <= 96 && !isCompleteSentence(b.text)) ? 'label'
         : 'body';
@@ -1033,18 +1154,30 @@
     const baseSize = Math.max(8, sourceSize * (block.kind === 'label' ? 0.92 : 0.96));
     const minSize = Math.max(7, baseSize * 0.54);
     const maxHeight = Math.max(baseSize * 1.32, block.height * s + baseSize * 0.72);
+    const tableLine = !!block.tableCell;
+    const weight = block.kind === 'heading' ? '700' : block.kind === 'label' ? '500' : '400';
 
     let fontSize = baseSize;
     let lines = [];
-    for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
-      ctx.font = `${block.kind === 'heading' ? '700' : block.kind === 'label' ? '500' : '400'} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
-      lines = wrapText(ctx, text, maxWidth);
-      const total = lines.length * fontSize * 1.28;
-      if (total <= maxHeight || fontSize <= minSize + 0.01) break;
+    if (tableLine) {
+      // 表格行只占原行高度，不能像普通段落一样向下换行；
+      // 译文字号按单元格宽度收缩，必要时再做轻微横向压缩。
+      for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
+        ctx.font = `${weight} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
+        if (ctx.measureText(String(text || '')).width <= maxWidth) break;
+      }
+      lines = [String(text || '')];
+    } else {
+      for (; fontSize >= minSize; fontSize -= Math.max(0.35, baseSize * 0.025)) {
+        ctx.font = `${weight} ${fontSize}px "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif`;
+        lines = wrapText(ctx, text, maxWidth);
+        const total = lines.length * fontSize * 1.28;
+        if (total <= maxHeight || fontSize <= minSize + 0.01) break;
+      }
     }
 
     const lineHeight = fontSize * 1.28;
-    const maxLines = Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
+    const maxLines = tableLine ? 1 : Math.max(1, Math.min(lines.length, Math.ceil(maxHeight / lineHeight)));
     const color = block.kind === 'heading' || block.kind === 'label' ? '#0b57d0' : '#173d66';
 
     ctx.save();
@@ -1061,8 +1194,13 @@
       const line = lines[i];
       if (!line) continue;
       // 白色描边保证中文压到图线/底色上时仍然可读，同时不铺满大白块
-      ctx.strokeText(line, x, y);
-      ctx.fillText(line, x, y);
+      if (tableLine) {
+        ctx.strokeText(line, x, y, maxWidth);
+        ctx.fillText(line, x, y, maxWidth);
+      } else {
+        ctx.strokeText(line, x, y);
+        ctx.fillText(line, x, y);
+      }
     }
     ctx.restore();
   }

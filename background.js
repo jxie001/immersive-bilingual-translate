@@ -1,19 +1,24 @@
 /* 沉浸式双语翻译 —— 后台 Service Worker
  * 职责：统一发起翻译请求（绕过网页的跨域限制）、结果缓存、接口降级。
- * 三种引擎：
+ * 四种引擎：
  *   bing   —— 必应免费翻译接口（无需 Key，国内可直连）
  *   google —— 谷歌免费翻译接口（无需 Key，需要能访问 googleapis.com）
+ *   baidu  —— 百度翻译开放平台（AppID + 密钥，国内直连，适合长期使用）
  *   llm    —— 任意 OpenAI 兼容的大模型接口（DeepSeek / 通义 / 智谱 / OpenAI 等）
  */
+
+importScripts('md5.js');
 
 const DEFAULTS = {
   provider: 'auto',
   targetLang: 'zh-CN',
   autoTranslate: false,
   displayMode: 'bilingual',
-  llmBaseUrl: 'https://api.deepseek.com/v1',
-  llmModel: 'deepseek-chat',
-  llmApiKey: ''
+  llmBaseUrl: 'https://api.deepseek.com',
+  llmModel: 'deepseek-flash',
+  llmApiKey: '',
+  baiduAppId: '',
+  baiduSecret: ''
 };
 
 const LANG_NAMES = {
@@ -36,8 +41,54 @@ const LANG_NAMES = {
   'hi': 'Hindi'
 };
 
-const PROVIDER_LABEL = { auto: '自动（谷歌优先）', bing: '必应翻译', google: '谷歌翻译', llm: 'AI 大模型' };
+const PROVIDER_LABEL = { auto: '自动（谷歌优先）', bing: '必应翻译', google: '谷歌翻译', baidu: '百度翻译', llm: 'AI 大模型' };
 const BING_LANG = { 'zh-CN': 'zh-Hans', 'zh-TW': 'zh-Hant' };
+
+/* 百度通用翻译的语言代码与扩展内部代码不同，这里做一层映射。
+ * 百度标准版单次 1000 字符、QPS 1；高级版单次 6000 字符、QPS 10。
+ * 默认按标准版的安全上限切分，保证未认证账号也能直接跑。 */
+const BAIDU_LANG = {
+  'zh-CN': 'zh',
+  'zh-TW': 'cht',
+  'en': 'en',
+  'ja': 'jp',
+  'ko': 'kor',
+  'fr': 'fra',
+  'de': 'de',
+  'es': 'spa',
+  'ru': 'ru',
+  'pt': 'pt',
+  'it': 'it',
+  'ar': 'ara',
+  'th': 'th',
+  'vi': 'vie',
+  'id': 'id',
+  'tr': 'tr',
+  'hi': 'hi'
+};
+const BAIDU_ENDPOINT = 'https://fanyi-api.baidu.com/api/trans/vip/translate';
+const BAIDU_MAX_CHARS = 1000;
+const BAIDU_MIN_INTERVAL = 1100;
+const BAIDU_ERRORS = {
+  52001: '请求超时，请重试',
+  52002: '百度系统错误，请重试',
+  52003: '未授权用户，请检查 AppID',
+  54000: '必填参数为空',
+  54001: '签名错误，请检查密钥',
+  54003: '访问频率受限，请稍后重试',
+  54004: '账户余额不足',
+  54005: '长 query 请求频繁，请稍后重试',
+  58000: '客户端 IP 非法，请检查百度控制台的服务器地址设置',
+  58001: '译文语言方向不支持',
+  58002: '服务当前已关闭',
+  58003: 'IP 被百度风控，请次日再试'
+};
+
+function providerReady(provider, cfg) {
+  if (provider === 'baidu') return !!(cfg.baiduAppId && cfg.baiduSecret);
+  if (provider === 'llm') return !!cfg.llmApiKey;
+  return provider === 'bing' || provider === 'google';
+}
 
 function getSettings() {
   return new Promise((resolve) => {
@@ -157,6 +208,155 @@ async function bingTranslate(texts, to) {
     return await bingBatch(texts, to, session);
   }
 }
+
+/* ------------------------------------------------------------------ *
+ * 百度翻译开放平台（通用文本翻译）
+ * 文档：https://fanyi-api.baidu.com/doc/21
+ * 请求：POST application/x-www-form-urlencoded
+ * 签名：sign = MD5(appid + q + salt + secret)
+ *
+ * 标准版单次 1000 字符、QPS 1；高级版单次 6000 字符、QPS 10。
+ * 这里按 1000 字符切分，未认证账号也能用；多个 chunk 之间留 1.1 秒，
+ * 避免触发 54003。PDF 一页通常 2-4 个 chunk，后台预取下一页时不会明显卡。
+ * ------------------------------------------------------------------ */
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function cleanBaiduText(text) {
+  return String(text == null ? '' : text)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\n+/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .trim();
+}
+
+function splitBaiduText(text) {
+  const clean = cleanBaiduText(text);
+  if (clean.length <= BAIDU_MAX_CHARS) return clean ? [clean] : [];
+
+  const parts = [];
+  let rest = clean;
+  while (rest.length > BAIDU_MAX_CHARS) {
+    let cut = rest.lastIndexOf(' ', BAIDU_MAX_CHARS);
+    if (cut < Math.floor(BAIDU_MAX_CHARS * 0.6)) cut = BAIDU_MAX_CHARS;
+    const part = rest.slice(0, cut).trim();
+    if (part) parts.push(part);
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) parts.push(rest);
+  return parts;
+}
+
+async function baiduBatch(items, to, cfg) {
+  const appid = String(cfg.baiduAppId || '').trim();
+  const secret = String(cfg.baiduSecret || '').trim();
+  if (!appid || !secret) throw new Error('百度翻译未配置 AppID 或密钥');
+
+  const target = BAIDU_LANG[to] || to;
+  if (!target) throw new Error('百度翻译不支持目标语言：' + to);
+
+  const q = items.join('\n');
+  const salt = String(Math.floor(Math.random() * 1000000000));
+  const sign = md5(appid + q + salt + secret);
+  const body = new URLSearchParams({
+    q: q,
+    from: 'auto',
+    to: target,
+    appid: appid,
+    salt: salt,
+    sign: sign
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  let res;
+  try {
+    res = await fetch(BAIDU_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+      signal: controller.signal
+    });
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('百度翻译请求超时');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let data;
+  try {
+    data = await res.json();
+  } catch (e) {
+    throw new Error('百度翻译返回 HTTP ' + res.status + '，内容不是 JSON');
+  }
+
+  if (data && data.error_code) {
+    const code = String(data.error_code);
+    const msg = BAIDU_ERRORS[code] || data.error_msg || '未知错误';
+    throw new Error('百度翻译错误 ' + code + '：' + msg);
+  }
+  if (!res.ok) throw new Error('百度翻译返回 HTTP ' + res.status);
+
+  const list = data && data.trans_result;
+  if (!Array.isArray(list) || list.length !== items.length) {
+    throw new Error('百度翻译返回段落数不一致（期望 ' + items.length + '，实际 ' + (list ? list.length : 0) + '）');
+  }
+  return list.map((item) => (item && typeof item.dst === 'string' ? item.dst : ''));
+}
+
+async function baiduTranslate(texts, to, cfg) {
+  const out = new Array(texts.length).fill('');
+
+  // 先把每条文本拆成不超过 1000 字符的 unit；同一条原文的多个 unit 最后再拼回去
+  const units = [];
+  texts.forEach((text, idx) => {
+    const parts = splitBaiduText(text);
+    parts.forEach((part, partIndex) => {
+      units.push({ idx: idx, text: part, partIndex: partIndex, partCount: parts.length });
+    });
+  });
+  if (!units.length) return out;
+
+  // 按字符预算装箱，尽量一次请求多翻几段，减少 QPS 压力
+  const chunks = [];
+  let current = [];
+  let currentLen = 0;
+  for (const unit of units) {
+    const addLen = (current.length ? 1 : 0) + unit.text.length;
+    if (current.length && currentLen + addLen > BAIDU_MAX_CHARS) {
+      chunks.push(current);
+      current = [];
+      currentLen = 0;
+    }
+    current.push(unit);
+    currentLen += (current.length > 1 ? 1 : 0) + unit.text.length;
+  }
+  if (current.length) chunks.push(current);
+
+  const partStore = new Map();
+  for (let c = 0; c < chunks.length; c++) {
+    if (c > 0) await sleep(BAIDU_MIN_INTERVAL);
+    const chunk = chunks[c];
+    const translated = await baiduBatch(chunk.map((u) => u.text), to, cfg);
+    translated.forEach((dst, k) => {
+      const unit = chunk[k];
+      let entry = partStore.get(unit.idx);
+      if (!entry) {
+        entry = { parts: new Array(unit.partCount).fill('') };
+        partStore.set(unit.idx, entry);
+      }
+      entry.parts[unit.partIndex] = dst || '';
+    });
+  }
+
+  partStore.forEach((entry, idx) => {
+    out[idx] = entry.parts.filter(Boolean).join(' ').trim();
+  });
+  return out;
+}
+
 
 /* ------------------------------------------------------------------ *
  * 谷歌免费翻译接口
@@ -366,6 +566,7 @@ function cacheSet(key, value) {
 function runProvider(provider, texts, to, cfg) {
   if (provider === 'auto') return autoTranslate(texts, to);
   if (provider === 'google') return googleTranslate(texts, to);
+  if (provider === 'baidu') return baiduTranslate(texts, to, cfg);
   if (provider === 'llm') return llmTranslate(texts, to, cfg);
   return bingTranslate(texts, to);
 }
@@ -388,14 +589,15 @@ async function handleTranslate(msg) {
 
   const payload = todo.map((i) => texts[i]);
 
-  // 候选引擎顺序：自动模式自带「谷歌→必应」互补；其余首选 → 另一个免费引擎 → 已配置的 AI 接口
+  // 候选引擎顺序：非严格模式先选中的引擎，失败后按「百度 → 必应 → 谷歌 → 已配置的大模型」降级。
+  // 测试接口时 strict=true，只测当前选中的引擎，避免百度凭据错误却悄悄落到必应。
+  const strict = !!msg.strict;
   const candidates = [provider];
-  if (provider !== 'llm' && provider !== 'auto') {
-    for (const p of ['bing', 'google']) {
-      if (p !== provider) candidates.push(p);
+  if (!strict && provider !== 'auto') {
+    for (const p of ['baidu', 'bing', 'google', 'llm']) {
+      if (p !== provider && providerReady(p, settings)) candidates.push(p);
     }
   }
-  if (provider !== 'llm' && settings.llmApiKey) candidates.push('llm');
 
   const errors = [];
   let output = null;
@@ -449,7 +651,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === 'testTranslate') {
-    handleTranslate({ texts: ['Hello world, this is a translation test.'] })
+    handleTranslate({
+      texts: ['Hello world, this is a translation test.'],
+      provider: msg.provider,
+      targetLang: msg.targetLang,
+      strict: true
+    })
       .then((r) => sendResponse(r))
       .catch((e) => sendResponse({ ok: false, error: (e && e.message) || String(e) }));
     return true;
