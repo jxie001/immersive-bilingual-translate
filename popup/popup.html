@@ -20,24 +20,37 @@
         <option value="auto">自动（谷歌优先，必应兜底）</option>
         <option value="bing">必应翻译（免费，无需 Key）</option>
         <option value="google">谷歌翻译（免费，需能访问谷歌）</option>
+        <option value="baidu">百度翻译（国内直连，需 AppID/密钥）</option>
         <option value="llm">AI 大模型（用自己的 Key）</option>
       </select>
     </label>
 
+    <div id="baiduBox" class="llm-box">
+      <label class="field">
+        <span>AppID</span>
+        <input id="baiduAppId" type="text" spellcheck="false" placeholder="百度翻译开放平台的 APP ID" />
+      </label>
+      <label class="field">
+        <span>密钥</span>
+        <input id="baiduSecret" type="password" spellcheck="false" placeholder="百度翻译开放平台的密钥" />
+      </label>
+      <p class="tip">百度翻译开放平台 → 通用文本翻译。标准版单次 1000 字符、QPS 1；高级版 6000 字符、QPS 10。免费额度以控制台为准，密钥只保存在本机。</p>
+    </div>
+
     <div id="llmBox" class="llm-box">
       <label class="field">
         <span>接口地址</span>
-        <input id="llmBaseUrl" type="text" spellcheck="false" placeholder="https://api.deepseek.com/v1" />
+        <input id="llmBaseUrl" type="text" spellcheck="false" placeholder="https://api.deepseek.com" />
       </label>
       <label class="field">
         <span>模型名称</span>
-        <input id="llmModel" type="text" spellcheck="false" placeholder="deepseek-chat" />
+        <input id="llmModel" type="text" spellcheck="false" placeholder="deepseek-flash" />
       </label>
       <label class="field">
         <span>API Key</span>
         <input id="llmApiKey" type="password" spellcheck="false" placeholder="sk-..." />
       </label>
-      <p class="tip">兼容 OpenAI 接口即可：DeepSeek、通义千问、智谱、Kimi、OpenAI 等。Key 只保存在本机。</p>
+      <p class="tip">兼容 OpenAI 接口即可：DeepSeek、通义千问、智谱、Kimi、OpenAI 等。DeepSeek 推荐模型名 <b>deepseek-flash</b>，Key 只保存在本机。</p>
     </div>
 
     <label class="row">

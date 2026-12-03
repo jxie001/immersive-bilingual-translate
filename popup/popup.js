@@ -5,12 +5,14 @@ const DEFAULTS = {
   targetLang: 'zh-CN',
   autoTranslate: false,
   displayMode: 'bilingual',
-  llmBaseUrl: 'https://api.deepseek.com/v1',
-  llmModel: 'deepseek-chat',
-  llmApiKey: ''
+  llmBaseUrl: 'https://api.deepseek.com',
+  llmModel: 'deepseek-flash',
+  llmApiKey: '',
+  baiduAppId: '',
+  baiduSecret: ''
 };
 
-const PROVIDER_LABEL = { auto: '自动（谷歌优先）', bing: '必应翻译', google: '谷歌翻译', llm: 'AI 大模型' };
+const PROVIDER_LABEL = { auto: '自动（谷歌优先）', bing: '必应翻译', google: '谷歌翻译', baidu: '百度翻译', llm: 'AI 大模型' };
 
 const $ = (id) => document.getElementById(id);
 const el = {
@@ -18,6 +20,9 @@ const el = {
   targetLang: $('targetLang'),
   displayMode: $('displayMode'),
   autoTranslate: $('autoTranslate'),
+  baiduBox: $('baiduBox'),
+  baiduAppId: $('baiduAppId'),
+  baiduSecret: $('baiduSecret'),
   llmBox: $('llmBox'),
   llmBaseUrl: $('llmBaseUrl'),
   llmModel: $('llmModel'),
@@ -45,6 +50,8 @@ function readForm() {
     targetLang: el.targetLang.value,
     displayMode: el.displayMode.value,
     autoTranslate: !!el.autoTranslate.checked,
+    baiduAppId: el.baiduAppId.value.trim(),
+    baiduSecret: el.baiduSecret.value.trim(),
     llmBaseUrl: el.llmBaseUrl.value.trim(),
     llmModel: el.llmModel.value.trim(),
     llmApiKey: el.llmApiKey.value.trim()
@@ -56,14 +63,18 @@ function fillForm(s) {
   el.targetLang.value = s.targetLang;
   el.displayMode.value = s.displayMode;
   el.autoTranslate.checked = !!s.autoTranslate;
+  el.baiduAppId.value = s.baiduAppId || '';
+  el.baiduSecret.value = s.baiduSecret || '';
   el.llmBaseUrl.value = s.llmBaseUrl || '';
   el.llmModel.value = s.llmModel || '';
   el.llmApiKey.value = s.llmApiKey || '';
+  el.baiduBox.classList.toggle('show', s.provider === 'baidu');
   el.llmBox.classList.toggle('show', s.provider === 'llm');
 }
 
 function save() {
   settings = Object.assign({}, settings, readForm());
+  el.baiduBox.classList.toggle('show', settings.provider === 'baidu');
   el.llmBox.classList.toggle('show', settings.provider === 'llm');
   chrome.storage.local.set(settings);
   sendToActiveTab({ type: 'settingsUpdated' });
@@ -101,7 +112,7 @@ chrome.storage.local.get(DEFAULTS, (s) => {
 ['provider', 'targetLang', 'displayMode', 'autoTranslate'].forEach((key) => {
   el[key].addEventListener('change', save);
 });
-['llmBaseUrl', 'llmModel', 'llmApiKey'].forEach((key) => {
+['llmBaseUrl', 'llmModel', 'llmApiKey', 'baiduAppId', 'baiduSecret'].forEach((key) => {
   el[key].addEventListener('input', () => {
     clearTimeout(el[key].__timer);
     el[key].__timer = setTimeout(save, 500);
@@ -139,7 +150,11 @@ el.btnPdf.addEventListener('click', () => {
 el.btnTest.addEventListener('click', async () => {
   save();
   setStatus('正在测试接口…');
-  const res = await chrome.runtime.sendMessage({ type: 'testTranslate' });
+  const res = await chrome.runtime.sendMessage({
+    type: 'testTranslate',
+    provider: el.provider.value,
+    targetLang: el.targetLang.value
+  });
   if (res && res.ok && res.translations && res.translations[0]) {
     const label = PROVIDER_LABEL[res.provider] || res.provider;
     setStatus('接口可用（' + label + '）：' + res.translations[0].slice(0, 40), 'ok');
